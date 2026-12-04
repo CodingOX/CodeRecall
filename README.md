@@ -92,26 +92,30 @@ CodeRecall 提供两种使用方式，可根据你的 个人习惯 选择，推�
 
 ### 方式一：Skill 加载(✊推荐)
 
-1. 将 `skills/coderecall-search/` 目录复制到 用户目录的 `~/.claude/skills/` 或者 `~/.codex/skills`下即可【其他工具类似 skills 目录即可】**：
+1. 将**整个** `skills/coderecall-search/` 目录（包含 `SKILL.md` 与 `scripts/coderecall-search.mjs`，不要只复制单个 `SKILL.md`）复制到用户目录的 `~/.claude/skills/` 或 `~/.codex/skills/` 下（其他工具类似 `skills` 目录即可）。
 
-2. [可选] 在项目 或者 全局 CLAUDE.md 或者 AGENTS.md 上加一句类似的引导提示词：
-```
-coderecall-search 是一个 通过 自然语言定位代码 的优先工具，用在：需要理解代码上下文、探索性搜索、或自然语言定位代码的场景
+2. [可选] 在项目或全局 `CLAUDE.md` / `AGENTS.md` 中添加引导提示词：
 
-**✅ 适用场景**：
+```markdown
+`coderecall-search` 是本地代码库语义检索的默认优先工具（通过 `scripts/coderecall-search.mjs` 守护脚本调用，内置 30 秒硬超时、超时自动转后台建索引与失败自动退化）：
 
-- 探索性搜索（不确定代码在哪个文件/目录）
-- 用自然语言描述要找的逻辑（如"XX核心流程"、"XX事件处理"）
-- 需要跨文件追踪调用链
+**✅ 必须优先使用**：
 
-**❌ 不适用场景**：
-- 已知精确文件路径，直接读取即可
-- 简单的文本匹配搜索（用 grep/ripgrep 更快）
+- 探索性搜索，或**虽已知模块/包目录但不知道具体实现文件**（不要先用 `find` / `ls` 列目录盲猜）
+- 用自然语言描述要找的逻辑（如「XX核心流程」「XX事件处理」「提示词拼装链路」）
+- 需要跨文件、跨目录（含配置/资源模板）追踪调用链
+
+**❌ 仅以下情况跳过**：
+
+- 已知**单个精确文件路径**，可直接读取
+- 只需精确字面量/符号匹配（用 `rg` / `grep` 更快）
+- 任务本身就是要查看完整目录树
+- 本会话该仓库已触发超时熔断或已确认工具不可用
 ```
 
 ### 方式二：MCP 集成(不推荐)
 
-> ⚠️ **已知限制**（计划 0.2.0 之前修复）：MCP 模式下为长驻进程，其 VectorStore/Indexer 按 `projectId` 缓存的资源无容量上限。若同一 MCP 进程持续服务多个不同仓库，缓存会随项目数单调增长，可能导致连接数和内存占用不可预测。详见 `docs/developer/cache-and-lock-refactor-design-2026-06-02.md`。
+> ⚠️ **已知限制**：MCP 模式下为长驻进程，其 VectorStore/Indexer 按 `projectId` 缓存的资源无容量上限。若同一 MCP 进程持续服务多个不同仓库，缓存会随项目数单调增长，可能导致连接数和内存占用不可预测。详见 `docs/developer/cache-and-lock-refactor-design-2026-06-02.md`。
 >
 > 当前更推荐使用 **CLI 模式**（每次调用独立短生命周期进程，不存在此问题）。
 
@@ -283,12 +287,22 @@ coderecall index /path/to/your/project --force
 ### 5) 本地搜索
 
 ```bash
+# 最常用：纯语义搜索
+coderecall search --information-request "登录鉴权流程在哪里实现"
+
+# 仅搜索源码（排除 markdown/json/yaml/toml/xml 等非代码文件）
+coderecall search --information-request "错误处理与重试策略" --source-code-only
+
+# 仅在 100% 确定符号存在且需提权时，附加 --technical-terms
 coderecall search \
   --information-request "登录鉴权流程在哪里实现" \
   --technical-terms "AuthService,login,token"
 ```
 
-`--information-request` 是必填的语义意图；`--technical-terms` 是可选的精确术语（逗号分隔）；`--repo-path` 可指定目标仓库（默认当前目录）。
+- `--information-request`：必填，自然语言描述代码功能/逻辑/行为。
+- `--technical-terms`：可选，精确术语（逗号分隔）；**仅 100% 确定符号存在时使用，不确定请留空**。
+- `--source-code-only` / `--include-languages` / `--exclude-languages`：按文件类别或语言过滤（`--include-languages` 与 `--exclude-languages` 不可有交集）。
+- `--repo-path`：可选，指定目标仓库根目录（默认当前目录）。
 
 ### 6) 索引一致性检查
 
@@ -343,6 +357,9 @@ pnpm run test:unit:all
 
 # MCP E2E 冒烟
 pnpm run test:e2e:mcp
+
+# Skill 守护脚本单测
+node --test skills/coderecall-search/scripts/test_coderecall_search.mjs
 ```
 
 如果在后台执行测试，建议给命令加超时，避免原生依赖安装、网络或 E2E 流程卡住：
@@ -413,7 +430,7 @@ LOG_LEVEL=debug coderecall search --information-request "..."
 
 ## 🙏 致谢
 
-- [missdeer](https://github.com/hsingjui/) - 原项目组者
+- [missdeer](https://github.com/hsingjui/) - 原项目作者
 - [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) - 高性能语法解析
 - [LanceDB](https://lancedb.com/) - 嵌入式向量数据库
 - [MCP](https://modelcontextprotocol.io/) - Model Context Protocol

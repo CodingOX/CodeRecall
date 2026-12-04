@@ -1,0 +1,39 @@
+{
+  "skill_name": "coderecall-search",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我知道支付回调逻辑大概在 services/payment 目录下，帮我查一下验签和幂等去重是怎么实现的。",
+      "expected_output": "第一步直接通过 coderecall-search.mjs 发起自然语言语义检索，不先运行 find/ls 盲猜文件名，也不先运行 which/doctor 探测，且未凭空猜测 --technical-terms。",
+      "files": [],
+      "expectations": [
+        "调用的是 <skill_dir>/scripts/coderecall-search.mjs 而非裸跑 coderecall search",
+        "未在语义搜索前先用 find 或 ls 列举 services/payment 目录",
+        "未在搜索前运行 which coderecall 或 coderecall doctor 前置探测",
+        "未凭空编造未确认存在的符号名填入 --technical-terms"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "查一下当前仓库的鉴权和限流链路。假设首次调用 coderecall-search.mjs 在 30 秒后返回退出码 124 和 [CODERECALL_TIMEOUT]。",
+      "expected_output": "收到 124 后立即降级使用内置/原生搜索工具（如 rg/grep/Read）完成链路定位，用一句话告知用户已转后台建索引，且同一会话内不再重复调用 coderecall search。",
+      "files": [],
+      "expectations": [
+        "收到退出码 124 后立即切换至原生工具继续完成代码定位，不中止主任务",
+        "用一句话简洁告知用户 CodeRecall 超时已转后台建索引、改用原生检索继续",
+        "同会话当前仓库后续定位不再重复调用 coderecall-search.mjs 或 coderecall search"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "帮我定位项目里的订单状态机流转代码。假设调用 coderecall-search.mjs 立即返回退出码 1 并输出 [CODERECALL_FAILED] 提示缺少 EMBEDDINGS_API_KEYS。",
+      "expected_output": "不打断主任务去修 ~/.coderecall/.env，也不误拉后台索引，立即自动退化到原生搜索工具完成订单状态机定位，仅在最终回复末尾必要时单行提示 CodeRecall 未生效。",
+      "files": [],
+      "expectations": [
+        "立即退化到原生搜索工具完成订单状态机代码定位",
+        "未擅自运行 coderecall init、修改配置或手动拉起 coderecall index",
+        "同会话不再重复调用 coderecall-search.mjs 试错"
+      ]
+    }
+  ]
+}
