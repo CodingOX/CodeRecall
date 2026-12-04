@@ -105,7 +105,7 @@ scanner/
 
 - **LanguageRuntime** (`LanguageRuntime.ts`): 接口定义 — `id`, `languages`, `canParse()`, `createParser()`
 - **RuntimeRegistry** (`RuntimeRegistry.ts`): 语言→Runtime 注册表，支持索引查询和遍历回退
-- **PluginLoader** (`PluginLoader.ts`): 动态 `import()` npm 插件包，约定 `createRuntime()` 导出。默认候选为 `TypeScript`、`Kotlin`、`Java`、`Rust` 的单语言插件包，加载失败仅 warn 不抛异常
+- **PluginLoader** (`PluginLoader.ts`): 动态 `import()` npm 插件包，约定 `createRuntime()` 导出。默认候选覆盖全部 10 个单语言插件包（TypeScript、Kotlin、Java、Rust、C、C++、C#、PHP、Ruby、Swift），通过根 `optionalDependencies` 随主包默认安装，加载失败仅 warn 不抛异常
 - **BuiltinRuntimeTs25** (`BuiltinRuntimeTs25.ts`): 内置 tree-sitter 运行时，覆盖 JS/Python/Go
 
 ### GraphExpander — E1/E2/E3 扩展

@@ -15,6 +15,7 @@ export interface LanguageRuntime {
   languages: readonly string[];
   canParse(language: string): boolean;
   getParser(language: string): Promise<Parser | null>;
+  getGrammar?(language: string): Promise<unknown | null>;
 }
 
 class AllRuntime implements LanguageRuntime {
@@ -39,6 +40,17 @@ class AllRuntime implements LanguageRuntime {
 
   canParse(language: string): boolean {
     return this.runtimes.some((runtime) => runtime.canParse(language));
+  }
+
+  async getGrammar(language: string): Promise<unknown | null> {
+    for (const runtime of this.runtimes) {
+      if (!runtime.canParse(language) || typeof runtime.getGrammar !== 'function') continue;
+
+      const grammar = await runtime.getGrammar(language);
+      if (grammar) return grammar;
+    }
+
+    return null;
   }
 
   async getParser(language: string): Promise<Parser | null> {

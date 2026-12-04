@@ -9,13 +9,32 @@ import {
   discoverPluginPackages,
 } from '../../src/chunking/runtime/PluginLoader.js';
 
-test('默认插件候选应切换到四个默认核心语言插件', () => {
-  assert.deepEqual(DEFAULT_PLUGIN_CANDIDATES, [
+test('默认插件候选应覆盖全部 10 个单语言插件并与 optionalDependencies 对齐', () => {
+  const expectedCandidates = [
     '@alistar.max/coderecall-lang-typescript',
     '@alistar.max/coderecall-lang-kotlin',
     '@alistar.max/coderecall-lang-java',
     '@alistar.max/coderecall-lang-rust',
-  ]);
+    '@alistar.max/coderecall-lang-c',
+    '@alistar.max/coderecall-lang-cpp',
+    '@alistar.max/coderecall-lang-csharp',
+    '@alistar.max/coderecall-lang-php',
+    '@alistar.max/coderecall-lang-ruby',
+    '@alistar.max/coderecall-lang-swift',
+  ];
+
+  assert.deepEqual(DEFAULT_PLUGIN_CANDIDATES, expectedCandidates);
+
+  const rootPkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
+    optionalDependencies?: Record<string, string>;
+  };
+
+  for (const pkgName of DEFAULT_PLUGIN_CANDIDATES) {
+    assert.ok(
+      rootPkg.optionalDependencies?.[pkgName],
+      `根 package.json optionalDependencies 缺少默认候选插件: ${pkgName}`,
+    );
+  }
 });
 
 test('应能发现有效插件 runtime', async () => {

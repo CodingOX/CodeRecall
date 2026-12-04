@@ -79,14 +79,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run tests
-        run: pnpm test
-
       - name: Build all packages (plugins first, then lang-all)
         run: |
           pnpm build
           pnpm -r --filter='!./packages/lang-all' build
           pnpm --filter='./packages/lang-all' build
+
+      - name: Run tests
+        run: pnpm test
 
       - name: Verify versions match tag
         run: |
@@ -225,8 +225,8 @@ jobs:
             ### 版本亮点
             - 支持 Node.js 20 / 22 / 24（Node 要求：`>=20 <25`，推荐 Node 22 LTS）
             - 主包默认内置 JavaScript / Python / Go 的 AST 分片能力
-            - TypeScript / Kotlin / Java / Rust 提升为默认核心支持
-            - C / C++ / C# / PHP / Ruby / Swift 继续通过按需插件增强
+            - 其余 10 门语言插件（TypeScript / Kotlin / Java / Rust / C / C++ / C# / PHP / Ruby / Swift）通过 `optionalDependencies` 随主包默认自动安装与加载
+            - 单个可选插件若因本机缺少编译环境等原因跳过安装，自动回退纯文本分片，不阻断安装与索引流程
 
             ### 安装主包
             ```bash
@@ -235,11 +235,5 @@ jobs:
             pnpm add -g @alistar.max/coderecall
             ```
 
-            ### 按需安装（示例）
-            ```bash
-            npm install -g @alistar.max/coderecall-lang-csharp
-            npm install -g @alistar.max/coderecall-lang-swift
-            ```
-
-            > `lang-ts21` / `lang-ts22` 历史兼容包已移除；请使用主包默认核心支持或对应单语言插件。
-            > 未安装插件时会自动回退到纯文本分片，不阻断索引流程。
+            > `lang-ts21` / `lang-ts22` 历史兼容包已移除；请直接使用主包默认安装或对应单语言插件。
+            > 未安装或跳过某个可选语言插件时会自动回退到纯文本分片，不阻断索引流程。

@@ -5,6 +5,12 @@ export const DEFAULT_PLUGIN_CANDIDATES = [
   '@alistar.max/coderecall-lang-kotlin',
   '@alistar.max/coderecall-lang-java',
   '@alistar.max/coderecall-lang-rust',
+  '@alistar.max/coderecall-lang-c',
+  '@alistar.max/coderecall-lang-cpp',
+  '@alistar.max/coderecall-lang-csharp',
+  '@alistar.max/coderecall-lang-php',
+  '@alistar.max/coderecall-lang-ruby',
+  '@alistar.max/coderecall-lang-swift',
 ] as const;
 
 type RuntimeFactory = () => unknown;
@@ -21,8 +27,8 @@ export interface PluginLoaderOptions {
 /**
  * 动态发现并加载语言插件包。
  *
- * 约定：插件包导出 createRuntime()，返回 LanguageRuntime。
- * 任何包加载失败或接口不符合约定时，仅输出 warn，不抛异常。
+ * 约定：10 个单语言插件默认通过主包 optionalDependencies 随包安装，
+ * 并导出 createRuntime() 返回 LanguageRuntime；未安装或加载失败时仅输出 warn，不抛异常。
  */
 export async function discoverPluginPackages(
   candidates: readonly string[] = DEFAULT_PLUGIN_CANDIDATES,

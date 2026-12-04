@@ -5,8 +5,9 @@
  * 基于 RuntimeRegistry 调度运行时。
  *
  */
-import type Parser from 'tree-sitter';
+import Parser from 'tree-sitter';
 import { BuiltinRuntimeTs25 } from './runtime/BuiltinRuntimeTs25.js';
+import type { LanguageRuntime } from './runtime/LanguageRuntime.js';
 import { discoverPluginPackages } from './runtime/PluginLoader.js';
 import { RuntimeRegistry } from './runtime/RuntimeRegistry.js';
 
@@ -56,6 +57,30 @@ function isTreeSitterParser(parser: unknown): parser is Parser {
 }
 
 /**
+ * 优先使用宿主自带的 tree-sitter（0.25+）实例化 Parser，
+ * 避免部分插件自带旧版 tree-sitter 无法加载新版 ABI grammar。
+ */
+async function createHostParser(
+  language: string,
+  runtime: LanguageRuntime,
+): Promise<Parser | null> {
+  if (typeof runtime.getGrammar !== 'function') return null;
+
+  const grammar = await runtime.getGrammar(language);
+  if (!grammar) return null;
+
+  const parser = new Parser();
+  try {
+    parser.setLanguage(grammar as Parser.Language);
+    return parser;
+  } catch (err) {
+    const error = err as { message?: string };
+    console.warn(`[ParserPool] 宿主 setLanguage 失败(${runtime.id}/${language}): ${error.message}`);
+    return null;
+  }
+}
+
+/**
  * 获取指定语言的解析器
  * @param language 语言标识
  * @returns Parser 实例，如果不支持该语言则返回 null
@@ -73,7 +98,8 @@ export async function getParser(language: string): Promise<Parser | null> {
     const runtime = registry.findRuntime(language);
     if (!runtime) return null;
 
-    const parser = await runtime.getParser(language);
+    const parser =
+      (await createHostParser(language, runtime)) ?? (await runtime.getParser(language));
     if (!isTreeSitterParser(parser)) {
       if (parser !== null) {
         console.warn(`[ParserPool] runtime(${runtime.id}) 返回了非法 parser，语言=${language}`);

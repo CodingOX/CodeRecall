@@ -5,6 +5,7 @@ export interface LanguageRuntime {
   languages: readonly string[];
   canParse(language: string): boolean;
   getParser(language: string): Promise<Parser | null>;
+  getGrammar?(language: string): Promise<unknown | null>;
 }
 
 type TreeSitterLanguage = unknown;
@@ -21,6 +22,11 @@ class Runtime implements LanguageRuntime {
 
   canParse(language: string): boolean {
     return language === LANGUAGE;
+  }
+
+  async getGrammar(language: string): Promise<TreeSitterLanguage | null> {
+    if (!this.canParse(language)) return null;
+    return this.loadGrammar();
   }
 
   async getParser(language: string): Promise<Parser | null> {

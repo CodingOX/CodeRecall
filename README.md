@@ -21,7 +21,7 @@
 ## ✨ 核心特性
 
 - **混合检索**：向量召回理解语义，FTS 召回匹配函数名、类名等精确术语，并通过 RRF 融合。
-- **AST 语义分片**：主包内置 JavaScript、Python、Go，并默认加载 TypeScript、Kotlin、Java、Rust 核心语言插件；其他语言通过按需插件增强。
+- **AST 语义分片**：主包内置 JavaScript、Python、Go，其余 10 门语言插件（TypeScript、Kotlin、Java、Rust、C、C++、C#、PHP、Ruby、Swift）通过 `optionalDependencies` 随主包默认自动安装与加载；未安装或未支持语言自动回退为纯文本分片。
 - **上下文扩展**：支持同文件邻居、面包屑补全、导入文件扩展，减少只命中孤立片段的问题。
 - **Token 感知打包**：合并相邻片段，控制上下文预算，避免输出过散或过长。
 - **CLI + MCP 双入口**：既能作为命令行工具独立检索，也能作为 MCP Server 接入 Claude、Codex 等客户端。
@@ -40,35 +40,15 @@
 npm install -g @alistar.max/coderecall
 ```
 
-### 默认核心支持
+### 默认语言支持（开箱即用）
 
-安装主包后，下列语言默认具备 AST 分片能力，无需额外安装语言插件：
+安装主包后，下列语言默认具备 AST 分片能力，无需再手动逐个安装语言插件：
 
-- JavaScript（主包内置）
-- Python（主包内置）
-- Go（主包内置）
-- TypeScript（默认核心插件，自动加载）
-- Kotlin（默认核心插件，自动加载）
-- Java（默认核心插件，自动加载）
-- Rust（默认核心插件，自动加载）
+- **主包内置**：JavaScript、Python、Go
+- **默认可选插件（随主包自动安装加载）**：TypeScript、Kotlin、Java、Rust、C、C++、C#、PHP、Ruby、Swift
 
-> 默认核心插件（TypeScript、Kotlin、Java、Rust）保持独立包边界，避免把更多 grammar 直接并入主包内置 runtime；安装主包时它们会自动加载，用户无需额外操作。
-
-### 按需安装语言包
-
-这些包属于按需语言插件，用来补齐默认核心支持以外语言的 AST 分片能力。**未安装语言插件时，对应语言仍可索引和搜索，但会回退为纯文本分片。**
-
-```bash
-# C / C++ /  C#
-npm install -g @alistar.max/coderecall-lang-c
-npm install -g @alistar.max/coderecall-lang-cpp
-npm install -g @alistar.max/coderecall-lang-csharp
-
-# PHP / Ruby  / Swift
-npm install -g @alistar.max/coderecall-lang-php
-npm install -g @alistar.max/coderecall-lang-ruby
-npm install -g @alistar.max/coderecall-lang-swift
-```
+> 10 个语言插件通过主包的 `optionalDependencies` 自动安装与发现，保持独立包边界并按需惰性加载。其中 `tree-sitter-kotlin` 当前上游未提供预编译二进制，若用户本机缺少 C++ 编译工具，npm/pnpm 会自动跳过该可选包而不阻断主包安装，对应语言自动回退为纯文本分片（仍可正常索引与搜索）。
+> 如在特殊隔离环境中需要单独补装某门语言，也可执行 `npm install -g @alistar.max/coderecall-lang-<lang>`。
 
 ## ⚙️ 初始化配置
 
@@ -375,28 +355,27 @@ macOS 默认没有 GNU `timeout` 时，可使用 `gtimeout`，或直接在任务
 
 ## 🌍 多语言支持
 
-CodeRecall 当前采用“主包内置 + 默认核心插件 + 按需插件”三层能力模型：
+CodeRecall 当前采用“主包内置 + 默认可选插件 + 纯文本回退”能力模型：
 
 - 主包内置 AST：JavaScript、Python、Go
-- 默认核心插件 AST：TypeScript、Kotlin、Java、Rust
-- 按需语言插件 AST：C#、C++、Ruby、C、PHP、Swift
-- 未安装按需语言插件：自动回退为纯文本分片，仍可索引、检索和返回上下文
+- 默认可选插件 AST（随主包 `optionalDependencies` 自动安装与加载）：TypeScript、Kotlin、Java、Rust、C#、C++、Ruby、C、PHP、Swift
+- 跳过安装或未支持的语言：自动回退为纯文本分片，仍可索引、检索和返回上下文
 
 | 语言 | 默认支持层级 | 插件包 | Import 解析 | 扩展名 |
 |------|--------------|------------|-------------|--------|
 | JavaScript | 主包内置 | 内置 | ✅ | `.js`, `.jsx`, `.mjs` |
 | Python | 主包内置 | 内置 | ✅ | `.py` |
 | Go | 主包内置 | 内置 | ✅ | `.go` |
-| TypeScript | 默认核心插件 | `@alistar.max/coderecall-lang-typescript` | ✅ | `.ts`, `.tsx` |
-| Kotlin | 默认核心插件 | `@alistar.max/coderecall-lang-kotlin` | ✅ | `.kt` |
-| Java | 默认核心插件 | `@alistar.max/coderecall-lang-java` | ✅ | `.java` |
-| Rust | 默认核心插件 | `@alistar.max/coderecall-lang-rust` | ✅ | `.rs` |
-| C# | 按需插件 | `@alistar.max/coderecall-lang-csharp` | ✅ | `.cs`, `.csx` |
-| C++ | 按需插件 | `@alistar.max/coderecall-lang-cpp` | ✅ | `.cpp`, `.cc`, `.cxx`, `.hpp` |
-| Ruby | 按需插件 | `@alistar.max/coderecall-lang-ruby` | ✅ | `.rb` |
-| C | 按需插件 | `@alistar.max/coderecall-lang-c` | ✅ | `.c`, `.h` |
-| PHP | 按需插件 | `@alistar.max/coderecall-lang-php` | ✅ | `.php` |
-| Swift | 按需插件 | `@alistar.max/coderecall-lang-swift` | ✅ | `.swift` |
+| TypeScript | 默认插件（optional） | `@alistar.max/coderecall-lang-typescript` | ✅ | `.ts`, `.tsx` |
+| Kotlin | 默认插件（optional） | `@alistar.max/coderecall-lang-kotlin` | ✅ | `.kt` |
+| Java | 默认插件（optional） | `@alistar.max/coderecall-lang-java` | ✅ | `.java` |
+| Rust | 默认插件（optional） | `@alistar.max/coderecall-lang-rust` | ✅ | `.rs` |
+| C# | 默认插件（optional） | `@alistar.max/coderecall-lang-csharp` | ✅ | `.cs`, `.csx` |
+| C++ | 默认插件（optional） | `@alistar.max/coderecall-lang-cpp` | ✅ | `.cpp`, `.cc`, `.cxx`, `.hpp` |
+| Ruby | 默认插件（optional） | `@alistar.max/coderecall-lang-ruby` | ✅ | `.rb` |
+| C | 默认插件（optional） | `@alistar.max/coderecall-lang-c` | ✅ | `.c`, `.h` |
+| PHP | 默认插件（optional） | `@alistar.max/coderecall-lang-php` | ✅ | `.php` |
+| Swift | 默认插件（optional） | `@alistar.max/coderecall-lang-swift` | ✅ | `.swift` |
 | Dart | 纯文本回退 | 当前无语言包 | ✅ | `.dart` |
 
 C# Import 解析支持 `using`、`using static`、`global using`、别名导入，并兼容 `global::` 与 `@` 标识符写法。
