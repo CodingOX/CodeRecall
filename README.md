@@ -178,6 +178,34 @@ tool_timeout_sec = 30
 
 ### 可选：Git Hook 后台异步自动索引（不阻塞提交）
 
+#### 方式一：复制提示词让 AI 助手自动配置（推荐）
+
+直接复制下面这段提示词发给当前仓库里的 AI 编程助手（Claude Code / Codex / Cursor / Antigravity 等），它会自动适配你的仓库 Hook 目录、Node 环境（fnm/nvm/volta）与已有 Hook，安全完成配置：
+
+```text
+请帮我为当前 Git 仓库配置「CodeRecall 后台异步自动索引」Git Hooks（至少配置 post-commit，若安全可一并配置 post-merge 和 post-checkout），要求：
+
+1. 先探测不破坏现有配置：
+   - 先用 `git rev-parse --git-path hooks` 和 `git config --get core.hooksPath` 确认实际生效的 hooks 目录，以及是否已存在 `post-commit` / `post-merge` / `post-checkout`、`.husky/`、`lefthook.yml` 等。
+   - 若检测到被 Git 跟踪的共享 Hook（如 `.husky/`、`.githooks/`），先停止并提醒我改配本地私有 hook 或确认后再改，不要直接修改入库文件；确保最终 `git status` 干净。
+   - 若对应本地 hook 文件已存在，禁止覆盖原有逻辑，使用 `# >>> coderecall-auto-index >>>` 与 `# <<< coderecall-auto-index <<<` 标记幂等追加/更新，并保持原有 `exit` 行为不受破坏。
+
+2. 自动解决 PATH 与 Node 环境问题（兼容 IDE/GUI 客户端提交）：
+   - 探测本机 `coderecall` 绝对路径（`command -v coderecall`）及其依赖的 `node` 所在目录（兼容 fnm / nvm / volta / pnpm / Homebrew），将对应目录固化到 Hook 的 `PATH` 兜底中（仅在本机私有 hook 中生效），避免 VS Code / IntelliJ 等 GUI 客户端提交时因找不到 `coderecall` 或 `node` 而静默失败。
+   - 若未来某环境未安装 `coderecall`，Hook 必须静默 `exit 0`，绝不能影响正常 `git commit`。
+
+3. 绝对禁止阻塞提交流程：
+   - 必须在后台彻底脱钩执行（断开 stdin/stdout/stderr）：
+     `nohup "$CODERECALL_BIN" index "$REPO_ROOT" </dev/null >>"${HOME}/.coderecall/logs/git-hook.log" 2>&1 &`
+   - Hook 脚本立即 `exit 0` 返回，不等待索引结束；`post-checkout` 仅在切换分支（`[ "${3:-0}" = "1" ]`）时触发，忽略单文件 `git checkout -- <file>`。
+
+4. 校验与反馈：
+   - 为 Hook 文件添加可执行权限（`chmod +x`），并用 `sh -n` 做语法检查。
+   - 完成后只输出：生效的 Hook 文件路径、探测到的 `coderecall` / `node` 路径、`git status` 是否干净，以及后台日志查看命令（`tail -f ~/.coderecall/logs/git-hook.log`）。
+```
+
+#### 方式二：手动配置
+
 在目标仓库根目录执行以下命令安装 `post-commit` Hook，每次提交完成后都会立即在后台异步触发 `coderecall index`：
 
 ```bash
