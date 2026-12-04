@@ -87,6 +87,8 @@ export interface EmbeddingResult {
 export interface EmbeddingProvider {
   /** 建议的流水线预取批次数（远程多 Key 建议 2，本地 CPU 推理建议 1） */
   readonly preferredPipelinePrefetch?: number;
+  /** 建议的单次请求批量大小（默认 20，可通过 EMBEDDINGS_BATCH_SIZE 调整） */
+  readonly preferredBatchSize?: number;
   embed(text: string): Promise<number[]>;
   embedBatch(
     texts: string[],
@@ -604,8 +606,12 @@ export class EmbeddingClient {
     this.rateLimitersByKey = this.buildRateLimitersByKey();
   }
 
+  get preferredBatchSize(): number {
+    return this.config.batchSize ?? 20;
+  }
+
   /**
-   * 构建 API Key 池：优先使用 apiKeys，缺失时回退到 apiKey
+   * 构建 API Key 池：优先使用 apiKeys，缺失时回退到 apiKey（本地免密服务返回单空串槽位）
    */
   private buildApiKeyPool(): string[] {
     const configuredKeys = Array.isArray(this.config.apiKeys)
@@ -616,7 +622,7 @@ export class EmbeddingClient {
       return configuredKeys;
     }
 
-    return [this.config.apiKey];
+    return [this.config.apiKey?.trim() || ''];
   }
 
   private buildRateLimitersByKey(): Map<string, RateLimitController> {
@@ -681,32 +687,48 @@ export class EmbeddingClient {
   }
 
   /**
-   * 获取单个文本的 Embedding
+   * 获取单个文本的 Embedding（自动应用查询侧指令前缀）
    */
   async embed(text: string): Promise<number[]> {
-    const results = await this.embedBatch([text]);
+    const prepared = this.config.queryPrefix ? `${this.config.queryPrefix}${text}` : text;
+    const results = await this.embedPreparedBatch([prepared], [text], 1);
     return results[0].embedding;
   }
 
   /**
-   * 批量获取 Embedding
+   * 批量获取 Embedding（自动应用文档侧指令前缀，返回结果保留原始文本）
    * @param texts 待处理的文本数组
-   * @param batchSize 每批次发送的文本数量（默认 20）
+   * @param batchSize 每批次发送的文本数量（默认 preferredBatchSize）
    * @param onProgress 可选的进度回调 (completed, total) => void
    */
   async embedBatch(
     texts: string[],
-    batchSize = 20,
+    batchSize = this.preferredBatchSize,
     onProgress?: (completed: number, total: number) => void,
   ): Promise<EmbeddingResult[]> {
     if (texts.length === 0) {
       return [];
     }
+    const prepared = this.config.documentPrefix
+      ? texts.map((text) => `${this.config.documentPrefix}${text}`)
+      : texts;
+    return this.embedPreparedBatch(prepared, texts, batchSize, onProgress);
+  }
+
+  private async embedPreparedBatch(
+    preparedTexts: string[],
+    originalTexts: string[],
+    batchSize: number,
+    onProgress?: (completed: number, total: number) => void,
+  ): Promise<EmbeddingResult[]> {
+    if (preparedTexts.length === 0) {
+      return [];
+    }
 
     // 将文本分批
     const batches: string[][] = [];
-    for (let i = 0; i < texts.length; i += batchSize) {
-      batches.push(texts.slice(i, i + batchSize));
+    for (let i = 0; i < preparedTexts.length; i += batchSize) {
+      batches.push(preparedTexts.slice(i, i + batchSize));
     }
 
     // 创建进度追踪器（传入外部回调）
@@ -724,8 +746,14 @@ export class EmbeddingClient {
       // 输出完成统计
       progress.complete();
 
-      // 扁平化结果
-      return batchResults.flat();
+      // 扁平化结果并还原原始文本
+      const flat = batchResults.flat();
+      if (originalTexts !== preparedTexts) {
+        for (const item of flat) {
+          item.text = originalTexts[item.index];
+        }
+      }
+      return flat;
     } catch (err) {
       controller.abort();
       progress.cancel();
@@ -1055,12 +1083,16 @@ export class EmbeddingClient {
       encoding_format: 'float',
     };
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (apiKey.trim().length > 0) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+
     const response = await fetch(this.config.baseUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers,
       body: JSON.stringify(requestBody),
       signal: createRequestSignal(signal),
     });
@@ -1109,7 +1141,7 @@ export class EmbeddingClient {
    */
   getRateLimiterStatus(): ReturnType<RateLimitController['getStatus']> {
     const firstKey = this.apiKeyPool[0];
-    const limiter = firstKey ? this.rateLimitersByKey.get(firstKey) : null;
+    const limiter = firstKey !== undefined ? this.rateLimitersByKey.get(firstKey) : null;
     if (!limiter) {
       throw new Error('当前没有可用的 Embedding 速率限制器');
     }

@@ -346,10 +346,17 @@ export class Indexer {
       return { success: 0, errors: 0 };
     }
 
+    const client = this.getOrCreateEmbeddingClient();
+    const batchSize = Math.max(1, client.preferredBatchSize ?? 20);
+    const prefetchDepth = Math.max(
+      1,
+      client.preferredPipelinePrefetch ?? PIPELINE_PREFETCH_BATCHES,
+    );
+
     const batches = splitIntoChunkBatches(files, BATCH_CHUNKS);
     const batchReqCounts = batches.map((batch) => {
       const chunks = batch.reduce((count, file) => count + file.chunks.length, 0);
-      return Math.ceil(chunks / 20);
+      return Math.ceil(chunks / batchSize);
     });
     const totalEmbeddingRequests = batchReqCounts.reduce((sum, count) => sum + count, 0);
     const batchCompleted = new Array<number>(batches.length).fill(0);
@@ -370,12 +377,6 @@ export class Indexer {
           batchIdx: number;
           batch: FileToIndex[];
         };
-
-    const client = this.getOrCreateEmbeddingClient();
-    const prefetchDepth = Math.max(
-      1,
-      client.preferredPipelinePrefetch ?? PIPELINE_PREFETCH_BATCHES,
-    );
 
     const startEmbedBatch = async (batchIdx: number): Promise<BatchEmbedOutcome> => {
       const batch = batches[batchIdx];
@@ -399,7 +400,7 @@ export class Indexer {
 
       // ===== 阶段 2: Embedding =====
       try {
-        const results = await client.embedBatch(batchTexts, 20, (completed, _total) => {
+        const results = await client.embedBatch(batchTexts, batchSize, (completed, _total) => {
           const prev = batchCompleted[batchIdx];
           if (completed > prev) {
             batchCompleted[batchIdx] = completed;

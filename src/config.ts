@@ -10,6 +10,7 @@
  * 此模块必须在应用启动时最先导入，以确保环境变量在其他模块加载前可用。
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import dotenv from 'dotenv';
 import {
@@ -69,6 +70,21 @@ RERANK_TOP_N=20
 
 # 显式包含模式（可选，逗号分隔；仅用于放行未知扩展名）
 # INCLUDE_PATTERNS=**/*.prompt,**/*.cue
+
+# --- 自建 GPU 服务示例（Apple Silicon MLX 推荐 Qwen3-Embedding-0.6B）---
+# EMBEDDINGS_BASE_URL=http://127.0.0.1:18080/v1/embeddings
+# EMBEDDINGS_MODEL=Qwen/Qwen3-Embedding-0.6B
+# EMBEDDINGS_DIMENSIONS=1024
+# EMBEDDINGS_RATE_PROFILE=local
+# EMBEDDINGS_BATCH_SIZE=20
+# EMBEDDINGS_QUERY_PREFIX=auto
+#
+# --- 自建通用 GPU 示例（llama-server + bge-m3-Q8_0，兼容线上 1024 维空间）---
+# EMBEDDINGS_BASE_URL=http://127.0.0.1:18081/v1/embeddings
+# EMBEDDINGS_MODEL=BAAI/bge-m3
+# EMBEDDINGS_DIMENSIONS=1024
+# EMBEDDINGS_RATE_PROFILE=local
+# EMBEDDINGS_BATCH_SIZE=32
 `;
 
 function loadEnv(): void {
@@ -108,6 +124,12 @@ export interface EmbeddingConfig {
   maxConcurrency: number;
   /** 向量维度 */
   dimensions: number;
+  /** 单次 Embedding 请求批量大小（默认 20） */
+  batchSize?: number;
+  /** 查询侧指令前缀（如 Qwen3-Embedding 检索指令） */
+  queryPrefix?: string;
+  /** 文档侧指令前缀 */
+  documentPrefix?: string;
   /** RPM 上限（令牌桶主动限流，0 表示不使用） */
   maxRpm: number;
   /** TPM 上限（令牌桶主动限流，0 表示不使用） */
@@ -140,7 +162,7 @@ export interface RerankerConfig {
   topN: number;
 }
 
-export type EmbeddingRateProfile = 'safe' | 'balanced' | 'fast';
+export type EmbeddingRateProfile = 'safe' | 'balanced' | 'fast' | 'local';
 export type CodeRecallProfile = 'quality' | 'balanced' | 'performance';
 
 export interface ChunkingProfileConfig {
@@ -156,6 +178,7 @@ const RATE_PROFILE_DEFAULTS: Record<
   safe: { maxConcurrency: 10, maxRpm: 600, maxTpm: 300000 },
   balanced: { maxConcurrency: 20, maxRpm: 2000, maxTpm: 500000 },
   fast: { maxConcurrency: 30, maxRpm: 2000, maxTpm: 1000000 },
+  local: { maxConcurrency: 4, maxRpm: 0, maxTpm: 0 },
 };
 
 const CHUNKING_PROFILE_DEFAULTS: Record<CodeRecallProfile, ChunkingProfileConfig> = {
@@ -171,6 +194,53 @@ function resolveProfile<T extends string>(
 ): T {
   const normalized = value?.trim().toLowerCase();
   return allowed.includes(normalized as T) ? (normalized as T) : fallback;
+}
+
+/**
+ * 判断地址是否指向本机回环服务（localhost / 127.0.0.1 / ::1），
+ * 自建本地服务默认允许免 API Key 调用。
+ */
+export function isLoopbackUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl || !rawUrl.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+const AUTO_QWEN3_QUERY_PREFIX =
+  'Instruct: Given a code search query, retrieve relevant code snippets that answer the query\nQuery:';
+
+/**
+ * 解析查询/文档指令前缀。支持 `auto` 按模型名称自动匹配，或自定义文本（支持 `\n` 转义）。
+ */
+function resolveEmbeddingPrefix(
+  rawValue: string | undefined,
+  model: string,
+  kind: 'query' | 'document',
+): string {
+  if (!rawValue || rawValue.trim() === '') {
+    return '';
+  }
+  if (rawValue.trim().toLowerCase() === 'auto') {
+    const normalizedModel = model.toLowerCase();
+    if (normalizedModel.includes('qwen3-embedding')) {
+      return kind === 'query' ? AUTO_QWEN3_QUERY_PREFIX : '';
+    }
+    if (normalizedModel.includes('embeddinggemma')) {
+      return kind === 'query' ? 'task: code retrieval | query: ' : 'title: none | text: ';
+    }
+    return '';
+  }
+  return rawValue.replace(/\\n/g, '\n');
 }
 
 // API 配置获取
@@ -275,7 +345,7 @@ export function checkEmbeddingEnv(): EnvCheckResult {
   const missingVars: string[] = [];
   const apiKeys = resolveApiKeys('EMBEDDINGS_API_KEY', 'EMBEDDINGS_API_KEYS');
 
-  if (apiKeys.length === 0) {
+  if (apiKeys.length === 0 && !isLoopbackUrl(process.env.EMBEDDINGS_BASE_URL)) {
     missingVars.push('EMBEDDINGS_API_KEY 或 EMBEDDINGS_API_KEYS');
   }
   if (!process.env.EMBEDDINGS_BASE_URL) {
@@ -299,7 +369,7 @@ export function checkRerankerEnv(): EnvCheckResult {
   const missingVars: string[] = [];
   const apiKeys = resolveApiKeys('RERANK_API_KEY', 'RERANK_API_KEYS');
 
-  if (apiKeys.length === 0) {
+  if (apiKeys.length === 0 && !isLoopbackUrl(process.env.RERANK_BASE_URL)) {
     missingVars.push('RERANK_API_KEY 或 RERANK_API_KEYS');
   }
   if (!process.env.RERANK_BASE_URL) {
@@ -353,11 +423,15 @@ export function getEmbeddingSpace(): EmbeddingSpace {
   }
 
   const config = getEmbeddingConfig();
+  const baseSpaceId = `remote:${config.model}:${config.baseUrl}:${config.dimensions}`;
+  const docSuffix = config.documentPrefix
+    ? `:doc=${crypto.createHash('sha256').update(config.documentPrefix).digest('hex').slice(0, 8)}`
+    : '';
   return {
     provider: 'remote',
     model: config.model,
     dimensions: config.dimensions,
-    spaceId: `remote:${config.model}:${config.baseUrl}:${config.dimensions}`,
+    spaceId: `${baseSpaceId}${docSuffix}`,
   };
 }
 
@@ -390,7 +464,7 @@ export function getEmbeddingConfig(): EmbeddingConfig {
   const model = process.env.EMBEDDINGS_MODEL;
   const rateProfile = resolveProfile<EmbeddingRateProfile>(
     process.env.EMBEDDINGS_RATE_PROFILE,
-    ['safe', 'balanced', 'fast'],
+    ['safe', 'balanced', 'fast', 'local'],
     'balanced',
   );
   const indexProfile = getCodeRecallProfile();
@@ -401,19 +475,29 @@ export function getEmbeddingConfig(): EmbeddingConfig {
     10,
   );
 
-  if (apiKeys.length === 0) {
-    throw new Error('EMBEDDINGS_API_KEY 或 EMBEDDINGS_API_KEYS 环境变量未设置');
-  }
   if (!baseUrl) {
     throw new Error('EMBEDDINGS_BASE_URL 环境变量未设置');
   }
   if (!model) {
     throw new Error('EMBEDDINGS_MODEL 环境变量未设置');
   }
+  if (apiKeys.length === 0 && !isLoopbackUrl(baseUrl)) {
+    throw new Error('EMBEDDINGS_API_KEY 或 EMBEDDINGS_API_KEYS 环境变量未设置');
+  }
 
   const dimensions = parseInt(process.env.EMBEDDINGS_DIMENSIONS || '1024', 10);
   const maxRpm = parseInt(process.env.EMBEDDINGS_MAX_RPM || String(rateDefaults.maxRpm), 10);
   const maxTpm = parseInt(process.env.EMBEDDINGS_MAX_TPM || String(rateDefaults.maxTpm), 10);
+  const rawBatchSize = parseInt(process.env.EMBEDDINGS_BATCH_SIZE || '20', 10);
+  const batchSize = Number.isSafeInteger(rawBatchSize)
+    ? Math.max(1, Math.min(256, rawBatchSize))
+    : 20;
+  const queryPrefix = resolveEmbeddingPrefix(process.env.EMBEDDINGS_QUERY_PREFIX, model, 'query');
+  const documentPrefix = resolveEmbeddingPrefix(
+    process.env.EMBEDDINGS_DOCUMENT_PREFIX,
+    model,
+    'document',
+  );
   const keyMaxConcurrencies = parsePerKeyNumberList(process.env.EMBEDDINGS_KEY_MAX_CONCURRENCIES);
   const keyMaxRpms = parsePerKeyNumberList(process.env.EMBEDDINGS_KEY_MAX_RPMS);
   const keyMaxTpms = parsePerKeyNumberList(process.env.EMBEDDINGS_KEY_MAX_TPMS);
@@ -423,7 +507,8 @@ export function getEmbeddingConfig(): EmbeddingConfig {
   const normalizedMaxRpm = Number.isNaN(maxRpm) ? 0 : maxRpm;
   const normalizedMaxTpm = Number.isNaN(maxTpm) ? 0 : maxTpm;
 
-  const keyConfigs = apiKeys.map((apiKey, index) => ({
+  const effectiveKeys = apiKeys.length > 0 ? apiKeys : [''];
+  const keyConfigs = effectiveKeys.map((apiKey, index) => ({
     apiKey,
     maxConcurrency:
       keyMaxConcurrencies[index] > 0 ? keyMaxConcurrencies[index] : normalizedMaxConcurrency,
@@ -432,7 +517,7 @@ export function getEmbeddingConfig(): EmbeddingConfig {
   }));
 
   return {
-    apiKey: apiKeys[0],
+    apiKey: apiKeys[0] ?? '',
     apiKeys,
     rateProfile,
     indexProfile,
@@ -442,6 +527,9 @@ export function getEmbeddingConfig(): EmbeddingConfig {
     model,
     maxConcurrency: normalizedMaxConcurrency,
     dimensions: normalizedDimensions,
+    batchSize,
+    queryPrefix,
+    documentPrefix,
     maxRpm: normalizedMaxRpm,
     maxTpm: normalizedMaxTpm,
   };
@@ -457,18 +545,18 @@ export function getRerankerConfig(): RerankerConfig {
   const model = process.env.RERANK_MODEL;
   const topN = parseInt(process.env.RERANK_TOP_N || '10', 10);
 
-  if (apiKeys.length === 0) {
-    throw new Error('RERANK_API_KEY 或 RERANK_API_KEYS 环境变量未设置');
-  }
   if (!baseUrl) {
     throw new Error('RERANK_BASE_URL 环境变量未设置');
   }
   if (!model) {
     throw new Error('RERANK_MODEL 环境变量未设置');
   }
+  if (apiKeys.length === 0 && !isLoopbackUrl(baseUrl)) {
+    throw new Error('RERANK_API_KEY 或 RERANK_API_KEYS 环境变量未设置');
+  }
 
   return {
-    apiKey: apiKeys[0],
+    apiKey: apiKeys[0] ?? '',
     apiKeys,
     baseUrl,
     model,
