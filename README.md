@@ -161,7 +161,70 @@ startup_timeout_sec = 20
 tool_timeout_sec = 30
 ```
 
-无论走 CLI 的 `coderecall search` 还是 MCP 的 `codebase-retrieval`，两者共用同一检索入口，每次调用都会先执行自动索引检查：首次使用自动完整索引，后续自动增量索引。
+### Skill vs MCP：自动增量更新与选型说明
+
+无论走 Skill / CLI 的 `coderecall search` 还是 MCP 的 `codebase-retrieval`，两者共用同一检索入口（`handleCodebaseRetrieval` → `ensureIndexed()`）：**每次检索前都会按文件 xxhash 自动执行增量索引**（首次完整建库，后续仅更新变更文件），日常开发无需每次手动提前更新。两者**均无后台文件监听（file watcher）或定时轮询更新**。
+
+| 对比维度 | Skill（`coderecall-search.mjs`） | MCP（`coderecall mcp`） |
+| :--- | :--- | :--- |
+| **增量更新时机** | **每次检索前自动增量**（按 xxhash 识别变更） | **完全一致**：每次工具调用前自动增量 |
+| **后台监听 / 定时更新** | 无 | **也无**（不会在写代码时静默更新） |
+| **首次全量 / 大批量变更容错** | **更稳**：内置 30 秒硬超时，超时后自动在后台脱钩执行 `coderecall index` 并立即降级原生工具，不阻塞对话 | **易阻塞**：无自动切后台降级，大改动时会阻塞当前工具调用直到客户端超时 |
+| **启动与上下文开销** | 按需触发，不常驻占用上下文；每次调用有数百毫秒子进程冷启动 | 进程常驻、无子进程冷启动，但工具 Schema 每轮常驻上下文 |
+
+**何时建议手动跑一次 `coderecall index .` 预热？**
+- **首次接入超大仓库**、**切换 Embedding 模型 / 向量空间**，或**切换分支一次变动数百上千个文件**时，建议先手动跑一次 `coderecall index .` 预热，避免首查等待或触发超时降级；
+- 如果希望在提交代码、`git pull` 或切分支后自动在后台补齐索引（完全不阻塞日常 Git 操作），可按下面方式挂载异步 Git Hook。
+
+### 可选：Git Hook 后台异步自动索引（不阻塞提交）
+
+在目标仓库根目录执行以下命令安装 `post-commit` Hook，每次提交完成后都会立即在后台异步触发 `coderecall index`：
+
+```bash
+cat <<'EOF' > .git/hooks/post-commit
+#!/bin/sh
+# 后台异步增量更新 CodeRecall 索引，绝不阻塞 git commit
+
+# 如使用 IDE / GUI 客户端提交且找不到命令，可按需补充 PATH（例如 fnm / nvm / pnpm 路径）
+# export PATH="$HOME/.local/share/pnpm:/opt/homebrew/bin:$PATH"
+
+CODERECALL_BIN="$(command -v coderecall 2>/dev/null || true)"
+[ -n "$CODERECALL_BIN" ] || exit 0
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+LOG_DIR="${HOME}/.coderecall/logs"
+mkdir -p "$LOG_DIR"
+
+# 关键：关闭 stdin/stdout/stderr 文件描述符并脱钩到后台，
+# 确保终端与 IDE Git 插件毫秒级返回，不等待索引完成
+nohup "$CODERECALL_BIN" index "$REPO_ROOT" \
+  </dev/null >>"$LOG_DIR/git-hook.log" 2>&1 &
+
+exit 0
+EOF
+chmod +x .git/hooks/post-commit
+```
+
+如需在 `git pull` / `git merge` 或切换分支后同样自动触发，可一并挂载 `post-merge` 与 `post-checkout`：
+
+```bash
+# post-merge 可直接复用同款脚本
+cp .git/hooks/post-commit .git/hooks/post-merge
+chmod +x .git/hooks/post-merge
+
+# post-checkout 建议仅在切换分支（$3 = 1）时触发，忽略单文件 checkout
+{
+  printf '#!/bin/sh\n[ "${3:-0}" = "1" ] || exit 0\n'
+  tail -n +2 .git/hooks/post-commit
+} > .git/hooks/post-checkout
+chmod +x .git/hooks/post-checkout
+```
+
+**为什么不会阻塞或互相干扰？**
+- **零阻塞返回**：通过 `nohup ... </dev/null >>... 2>&1 &` 彻底断开标准输入/输出/错误流，无论是命令行还是 VS Code / IntelliJ 等 GUI 客户端都能立即完成提交。
+- **连续提交安全**：CodeRecall 内置按项目隔离的跨进程文件锁（`withLock`），短时间连续提交会安全串行增量更新，不会损坏 SQLite / LanceDB 索引。
+- **本地私有、不影响团队**：`.git/hooks/` 不受 Git 版本控制；若环境未安装 `coderecall`，脚本直接 `exit 0` 跳过。
+- **日志可观测**：后台增量日志追加写入 `~/.coderecall/logs/git-hook.log`，排查方便。
 
 
 ## 🖥️ CLI 使用
@@ -319,6 +382,7 @@ C# Import 解析支持 `using`、`using static`、`global using`、别名导入�
 README 只保留安装、配置、CLI、MCP 和测试入口。更细的工程内容请看独立文档：
 
 - 开发者指南：`docs/developer/developer-guide.md`
+- 自建本地 GPU Embedding 服务（MLX / llama.cpp 与指令前缀配置）：`docs/developer/self-hosted-embedding.md`
 - 发布流程：`docs/release/local-manual-release.md`
 
 基础架构概览：
