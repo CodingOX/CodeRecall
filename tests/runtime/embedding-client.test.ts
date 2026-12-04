@@ -351,3 +351,82 @@ test('正常批处理完成时行为不变（回归验证）', async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('遇到 SiliconFlow 20015 / parameter is invalid 时应自动二分拆批并按原始顺序返回', async () => {
+  const client = new EmbeddingClient(TEST_CONFIG);
+  const originalFetch = globalThis.fetch;
+  const requestBatchSizes: number[] = [];
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] };
+    const batch = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+    requestBatchSizes.push(batch.length);
+
+    if (batch.length > 2) {
+      return new Response(
+        JSON.stringify({
+          code: 20015,
+          message: 'The parameter is invalid. Please check again.',
+          data: null,
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    return makeSuccessResponse(batch.length);
+  }) as typeof fetch;
+
+  try {
+    const texts = ['c1', 'c2', 'c3', 'c4', 'c5'];
+    const results = await client.embedBatch(texts, 5);
+
+    assert.equal(results.length, 5);
+    assert.deepEqual(
+      results.map((item) => item.index),
+      [0, 1, 2, 3, 4],
+    );
+    assert.equal(requestBatchSizes[0], 5);
+    assert.ok(requestBatchSizes.some((size) => size <= 2));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('遇到 503 服务过载时应自动退避重试并轮询下一个 key 成功', async () => {
+  const client = new EmbeddingClient({
+    ...TEST_CONFIG,
+    apiKey: 'legacy-key',
+    apiKeys: ['overload-key-1', 'overload-key-2'],
+    maxConcurrency: 1,
+  });
+  const originalFetch = globalThis.fetch;
+  const usedAuthHeaders: string[] = [];
+  let callCount = 0;
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    usedAuthHeaders.push(headers.get('Authorization') || '');
+    callCount++;
+
+    if (callCount === 1) {
+      return new Response(
+        JSON.stringify({
+          code: 50603,
+          message: 'Model service overloaded. Please try again later.',
+          data: null,
+        }),
+        { status: 503, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    return makeSuccessResponse(2);
+  }) as typeof fetch;
+
+  try {
+    const results = await client.embedBatch(['x1', 'x2'], 2);
+    assert.equal(results.length, 2);
+    assert.deepEqual(usedAuthHeaders, ['Bearer overload-key-1', 'Bearer overload-key-2']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

@@ -9,7 +9,12 @@
 
 import fs from 'node:fs';
 import * as lancedb from '@lancedb/lancedb';
+import { logger } from '../utils/logger.js';
 import { getProjectDataDir, getProjectVectorDir } from '../utils/paths.js';
+
+export const DELETE_BATCH_SIZE = 500;
+export const QUERY_BATCH_SIZE = 500;
+const PREDICATE_PAIR_BATCH_SIZE = 50;
 
 // ===========================================
 // 类型定义
@@ -157,7 +162,7 @@ export class VectorStore {
    * 才能在“批量写 + 子批次确认”模式下保持中断可恢复语义一致。
    */
   static splitUpsertBatches<T extends { records: unknown[] }>(files: T[]): T[][] {
-    const BATCH_FILES = 50;
+    const BATCH_FILES = 200;
     const BATCH_RECORDS = 5000;
 
     const batches: T[][] = [];
@@ -192,14 +197,16 @@ export class VectorStore {
    *
    * 流程：
    * 1. 将文件分成小批次（每批最多 BATCH_FILES 个文件或 BATCH_RECORDS 条记录）
-   * 2. 每批执行：插入新 records → 删除旧版本
+   * 2. 每批执行：仅对表中已存在的文件做先插后删幂等保护；纯新增或 appendOnly 直接单次 add
    *
-   * 分批是必要的，因为 LanceDB native 模块在处理超大数据时可能崩溃
+   * 分批是必要的，因为 LanceDB native 模块在处理超大数据或超长 OR 谓词时可能崩溃
    *
    * @param files 文件列表，每个包含 path、hash 和 records
+   * @param options appendOnly=true 时跳过查重、update 与 delete，直接追加写入
    */
   async batchUpsertFiles(
     files: Array<{ path: string; hash: string; records: ChunkRecord[] }>,
+    options?: { appendOnly?: boolean },
   ): Promise<void> {
     if (!this.db) throw new Error('VectorStore not initialized');
     if (files.length === 0) return;
@@ -224,41 +231,89 @@ export class VectorStore {
       const nonEmptyFiles = batch.filter((f) => f.records.length > 0);
       const emptyFilePaths = batch.filter((f) => f.records.length === 0).map((f) => f.path);
 
-      // 0. 幂等重入保护：插入前将同 path 同 hash 的残留记录标记为 retry: 前缀
-      if (this.table && nonEmptyFiles.length > 0) {
-        const retryConditions = nonEmptyFiles
-          .map(
-            (f) =>
-              `(file_path = '${this.escapeString(f.path)}' AND file_hash = '${this.escapeString(f.hash)}')`,
-          )
-          .join(' OR ');
-        await this.table.update({
-          where: retryConditions,
-          valuesSql: { file_hash: "concat('retry:', file_hash)" },
-        });
-      }
-
-      // 1. 批量插入本批次的 records
       if (!this.table) {
+        // 表尚未创建：首次批量创建即包含完整新数据，无需 update/delete
         await this.ensureTable(batchRecords);
-      } else {
+      } else if (options?.appendOnly) {
+        // 全量重建等 appendOnly 场景：跳过已存在查询与旧版本清理，单次 add 落盘
         await this.table.add(batchRecords as unknown as Record<string, unknown>[]);
-      }
+      } else {
+        // 仅查询本批中已在表内存在的 file_path，纯新增文件自动跳过 update/delete
+        const existingPaths = await this.findExistingPaths(nonEmptyFiles.map((f) => f.path));
+        const filesInTable = nonEmptyFiles.filter((f) => existingPaths.has(f.path));
 
-      // 2. 批量删除本批次的旧版本（包含被标记为 retry: 的同 hash 旧记录）
-      if (this.table && nonEmptyFiles.length > 0) {
-        const deleteConditions = nonEmptyFiles
-          .map(
-            (f) =>
-              `(file_path = '${this.escapeString(f.path)}' AND file_hash != '${this.escapeString(f.hash)}')`,
-          )
-          .join(' OR ');
-        await this.table.delete(deleteConditions);
+        // 0. 幂等重入保护：插入前仅将已存在文件中同 path 同 hash 的残留记录标记为 retry: 前缀
+        if (filesInTable.length > 0) {
+          for (let i = 0; i < filesInTable.length; i += PREDICATE_PAIR_BATCH_SIZE) {
+            const slice = filesInTable.slice(i, i + PREDICATE_PAIR_BATCH_SIZE);
+            const retryConditions = slice
+              .map(
+                (f) =>
+                  `(file_path = '${this.escapeString(f.path)}' AND file_hash = '${this.escapeString(f.hash)}')`,
+              )
+              .join(' OR ');
+            await this.table.update({
+              where: retryConditions,
+              valuesSql: { file_hash: "concat('retry:', file_hash)" },
+            });
+          }
+        }
+
+        // 1. 批量插入本批次的 records
+        await this.table.add(batchRecords as unknown as Record<string, unknown>[]);
+
+        // 2. 批量删除已存在文件的旧版本（包含被标记为 retry: 的同 hash 旧记录）
+        if (filesInTable.length > 0) {
+          for (let i = 0; i < filesInTable.length; i += PREDICATE_PAIR_BATCH_SIZE) {
+            const slice = filesInTable.slice(i, i + PREDICATE_PAIR_BATCH_SIZE);
+            const deleteConditions = slice
+              .map(
+                (f) =>
+                  `(file_path = '${this.escapeString(f.path)}' AND file_hash != '${this.escapeString(f.hash)}')`,
+              )
+              .join(' OR ');
+            await this.table.delete(deleteConditions);
+          }
+        }
       }
 
       // 3. 彻底清理缩减为 0 chunk 的文件旧向量
-      await this.deleteFiles(emptyFilePaths);
+      if (emptyFilePaths.length > 0) {
+        await this.deleteFiles(emptyFilePaths);
+      }
     }
+  }
+
+  /**
+   * 构造扁平 IN (...) 谓词，避免超长 OR 链导致 DataFusion 递归解析栈溢出
+   */
+  private buildInClause(column: string, values: string[]): string {
+    const escaped = values.map((v) => `'${this.escapeString(v)}'`).join(', ');
+    return `${column} IN (${escaped})`;
+  }
+
+  /**
+   * 轻量查询一批路径中已在 LanceDB chunks 表存在的路径集合
+   */
+  private async findExistingPaths(filePaths: string[]): Promise<Set<string>> {
+    const existing = new Set<string>();
+    if (!this.table || filePaths.length === 0) return existing;
+
+    const uniquePaths = Array.from(new Set(filePaths));
+    for (let i = 0; i < uniquePaths.length; i += QUERY_BATCH_SIZE) {
+      const slice = uniquePaths.slice(i, i + QUERY_BATCH_SIZE);
+      const rows = await this.table
+        .query()
+        .where(this.buildInClause('file_path', slice))
+        .select(['file_path'])
+        .toArray();
+      for (const row of rows as Array<{ file_path?: string }>) {
+        if (typeof row.file_path === 'string') {
+          existing.add(row.file_path);
+        }
+      }
+    }
+    return existing;
   }
 
   /**
@@ -270,14 +325,16 @@ export class VectorStore {
   }
 
   /**
-   * 批量删除文件（性能优化：单次 DELETE 替代 N 次循环）
+   * 批量删除文件（使用分批 IN (...) 避免 DataFusion 递归 AST 栈溢出）
    */
   async deleteFiles(filePaths: string[]): Promise<void> {
     if (!this.table || filePaths.length === 0) return;
 
-    // 使用单条 DELETE + OR 条件，将 N 次往返优化为 1 次
-    const conditions = filePaths.map((p) => `file_path = '${this.escapeString(p)}'`).join(' OR ');
-    await this.table.delete(conditions);
+    const uniquePaths = Array.from(new Set(filePaths));
+    for (let i = 0; i < uniquePaths.length; i += DELETE_BATCH_SIZE) {
+      const slice = uniquePaths.slice(i, i + DELETE_BATCH_SIZE);
+      await this.table.delete(this.buildInClause('file_path', slice));
+    }
   }
 
   /**
@@ -322,19 +379,20 @@ export class VectorStore {
     const result = new Map<string, ChunkRecord[]>();
     if (!this.table || filePaths.length === 0) return result;
 
-    // 单次查询所有文件
-    const conditions = filePaths.map((p) => `file_path = '${this.escapeString(p)}'`).join(' OR ');
+    const uniquePaths = Array.from(new Set(filePaths));
+    for (let i = 0; i < uniquePaths.length; i += QUERY_BATCH_SIZE) {
+      const slice = uniquePaths.slice(i, i + QUERY_BATCH_SIZE);
+      const rows = await this.table.query().where(this.buildInClause('file_path', slice)).toArray();
 
-    const rows = await this.table.query().where(conditions).toArray();
-
-    // 按文件分组
-    for (const row of rows as ChunkRecord[]) {
-      let arr = result.get(row.file_path);
-      if (!arr) {
-        arr = [];
-        result.set(row.file_path, arr);
+      // 按文件分组
+      for (const row of rows as ChunkRecord[]) {
+        let arr = result.get(row.file_path);
+        if (!arr) {
+          arr = [];
+          result.set(row.file_path, arr);
+        }
+        arr.push(row);
       }
-      arr.push(row);
     }
 
     // 每个文件内按 chunk_index 排序
@@ -343,6 +401,46 @@ export class VectorStore {
     }
 
     return result;
+  }
+
+  /**
+   * 为 file_path 创建 B-tree 标量索引，加速按路径过滤与删除定位
+   */
+  async ensurePathIndex(): Promise<void> {
+    if (!this.table) return;
+    try {
+      const indices = await this.table.listIndices();
+      const hasPathIndex = indices.some((idx) => idx.columns.includes('file_path'));
+      if (!hasPathIndex) {
+        await this.table.createIndex('file_path', { config: lancedb.Index.btree() });
+      }
+    } catch (err) {
+      const error = err as { message?: string };
+      logger.warn({ error: error.message }, '创建 file_path 标量索引失败（忽略继续）');
+    }
+  }
+
+  /**
+   * 按需压缩 LanceDB 碎片并清理过期版本（避免小文件与 _deletions 无限膨胀）
+   */
+  async optimizeIfNeeded(hint?: {
+    indexedCount?: number;
+    deletedCount?: number;
+  }): Promise<boolean> {
+    if (!this.table) return false;
+    try {
+      const stats = await this.table.stats();
+      const numFragments = stats.fragmentStats?.numFragments ?? 0;
+      const shouldOptimize = numFragments >= 16 || (hint?.deletedCount ?? 0) >= 50;
+      if (!shouldOptimize) return false;
+
+      await this.table.optimize({ cleanupOlderThan: new Date(Date.now() - 60_000) });
+      return true;
+    } catch (err) {
+      const error = err as { message?: string };
+      logger.warn({ error: error.message }, 'LanceDB optimize 失败（忽略继续）');
+      return false;
+    }
   }
 
   /**

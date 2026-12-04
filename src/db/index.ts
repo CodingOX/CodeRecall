@@ -145,6 +145,7 @@ export function initDb(projectId: string): Database.Database {
   const db = new Database(dbPath);
   db.pragma('busy_timeout = 5000');
   db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = NORMAL');
 
   // 创建 files 表
   db.exec(`
@@ -396,11 +397,13 @@ export function clear(db: Database.Database): void {
   // 直接 DELETE 会逐步清理 FTS shadow table，明显慢于 drop 后重建空表。
   try {
     db.exec('DROP TABLE IF EXISTS files_fts');
+    db.exec('DROP TABLE IF EXISTS files_fts_map');
   } catch {
     // FTS 表可能尚未初始化，忽略即可
   }
   try {
     db.exec('DROP TABLE IF EXISTS chunks_fts');
+    db.exec('DROP TABLE IF EXISTS chunks_fts_map');
   } catch {
     // FTS 表可能尚未初始化，忽略即可
   }

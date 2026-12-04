@@ -70,6 +70,12 @@ interface EmbeddingErrorResponse {
   code?: number | string;
 }
 
+/** 带 HTTP 状态码与上游业务错误码的 Embedding 异常 */
+interface EmbeddingApiError extends Error {
+  status?: number;
+  apiCode?: number | string;
+}
+
 /** Embedding 结果 */
 export interface EmbeddingResult {
   text: string;
@@ -79,6 +85,8 @@ export interface EmbeddingResult {
 
 /** 远程客户端和本地模型共用的向量化入口。 */
 export interface EmbeddingProvider {
+  /** 建议的流水线预取批次数（远程多 Key 建议 2，本地 CPU 推理建议 1） */
+  readonly preferredPipelinePrefetch?: number;
   embed(text: string): Promise<number[]>;
   embedBatch(
     texts: string[],
@@ -580,6 +588,7 @@ export function resetRateLimitController(): void {
  * Embedding 客户端类
  */
 export class EmbeddingClient {
+  readonly preferredPipelinePrefetch = 2;
   private config: EmbeddingConfig;
   private readonly apiKeyPool: string[];
   private readonly rateLimitersByKey: Map<string, RateLimitController>;
@@ -788,10 +797,17 @@ export class EmbeddingClient {
           throw new Error('Embedding 批处理已中止');
         }
 
-        const error = err as { message?: string; code?: string };
+        const error = err as {
+          message?: string;
+          code?: string;
+          status?: number;
+          apiCode?: number | string;
+        };
         const errorMessage = error.message || '';
-        const isRateLimited = errorMessage.includes('429') || errorMessage.includes('rate');
+        const isRateLimited =
+          error.status === 429 || errorMessage.includes('429') || errorMessage.includes('rate');
         const isNetworkError = this.isNetworkError(err);
+        const isTransientServerError = this.isTransientServerError(err);
         const isPayloadTooLarge = this.isPayloadTooLarge(err);
         const isAuthErr = this.isAuthError(err);
 
@@ -799,20 +815,25 @@ export class EmbeddingClient {
           rateLimiter.releaseForRetry();
           await rateLimiter.triggerRateLimit();
           networkRetries = 0;
-        } else if (isNetworkError && networkRetries < MAX_NETWORK_RETRIES) {
+        } else if (
+          (isNetworkError || isTransientServerError) &&
+          networkRetries < MAX_NETWORK_RETRIES
+        ) {
           networkRetries++;
           const delayMs = INITIAL_RETRY_DELAY_MS * 2 ** (networkRetries - 1);
           logger.warn(
             {
               error: errorMessage,
+              status: error.status,
+              apiCode: error.apiCode,
               retry: networkRetries,
               maxRetries: MAX_NETWORK_RETRIES,
               delayMs,
             },
-            '网络错误，准备重试',
+            isTransientServerError ? '上游服务过载，准备重试' : '网络错误，准备重试',
           );
           rateLimiter.releaseForRetry();
-          // 保留现有契约：网络重试会轮询到下一个 Key，而不是固定复用当前 Key。
+          // 保留现有契约：网络/过载重试会轮询到下一个 Key，而不是固定复用当前 Key。
           currentKeyIndex = null;
           currentApiKey = null;
           await sleep(delayMs);
@@ -872,8 +893,11 @@ export class EmbeddingClient {
         } else {
           rateLimiter.releaseFailure();
 
-          if (isNetworkError) {
-            logger.error({ error: errorMessage, retries: networkRetries }, '网络错误重试次数耗尽');
+          if (isNetworkError || isTransientServerError) {
+            logger.error(
+              { error: errorMessage, retries: networkRetries },
+              isTransientServerError ? '上游服务过载重试次数耗尽' : '网络错误重试次数耗尽',
+            );
           }
 
           throw err;
@@ -930,14 +954,25 @@ export class EmbeddingClient {
   }
 
   /**
-   * 判断是否为请求体过大错误（HTTP 413）
+   * 判断是否为请求体或上下文 token 超限错误（HTTP 413、SiliconFlow 20015 等）
    */
   private isPayloadTooLarge(err: unknown): boolean {
-    const error = err as { message?: string; code?: string };
+    const error = err as {
+      message?: string;
+      code?: string | number;
+      status?: number;
+      apiCode?: string | number;
+    };
     const message = (error.message || '').toLowerCase();
-    const code = (error.code || '').toString().toLowerCase();
+    const code = (error.code ?? '').toString().toLowerCase();
+    const apiCode = (error.apiCode ?? '').toString().toLowerCase();
 
-    if (message.includes('413')) {
+    if (error.status === 413 || code === '413' || message.includes('413')) {
+      return true;
+    }
+
+    // SiliconFlow 在批量超过 8192 token 上限时常返回 HTTP 400 + code=20015
+    if (apiCode === '20015' || code === '20015') {
       return true;
     }
 
@@ -946,6 +981,13 @@ export class EmbeddingClient {
       'request entity too large',
       'content too large',
       'entity too large',
+      'the parameter is invalid',
+      'parameter is invalid',
+      'maximum context length',
+      'exceeds the maximum',
+      'too many tokens',
+      'token limit',
+      'input is too long',
     ];
 
     for (const pattern of payloadTooLargePatterns) {
@@ -954,7 +996,29 @@ export class EmbeddingClient {
       }
     }
 
-    return code === '413';
+    return false;
+  }
+
+  /**
+   * 判断是否为上游瞬时过载错误（502/503/504 或过载提示；不包含 500）
+   */
+  private isTransientServerError(err: unknown): boolean {
+    const error = err as { message?: string; status?: number };
+    if (error.status === 502 || error.status === 503 || error.status === 504) {
+      return true;
+    }
+
+    const message = (error.message || '').toLowerCase();
+    const transientPatterns = [
+      'overloaded',
+      'try again later',
+      'service unavailable',
+      'temporarily unavailable',
+      'bad gateway',
+      'gateway timeout',
+    ];
+
+    return transientPatterns.some((pattern) => message.includes(pattern));
   }
 
   /**
@@ -962,6 +1026,9 @@ export class EmbeddingClient {
    */
   private isAuthError(err: unknown): boolean {
     const error = err as { message?: string; status?: number };
+    if (error.status === 401 || error.status === 403) {
+      return true;
+    }
     const message = (error.message || '').toLowerCase();
     return (
       message.includes('401') ||
@@ -1007,7 +1074,10 @@ export class EmbeddingClient {
         data.message ||
         (typeof data.code !== 'undefined' ? `code=${data.code}` : undefined) ||
         `HTTP ${response.status}`;
-      throw new Error(`Embedding API 错误: ${errorMsg}`);
+      const apiErr: EmbeddingApiError = new Error(`Embedding API 错误: ${errorMsg}`);
+      apiErr.status = response.status;
+      apiErr.apiCode = data.code ?? data.error?.code;
+      throw apiErr;
     }
 
     const results: EmbeddingResult[] = data.data.map((item) => ({

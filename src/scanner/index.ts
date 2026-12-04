@@ -343,11 +343,16 @@ export async function scan(rootPath: string, options: ScanOptions = {}): Promise
         }
 
         // 传递进度回调给 indexer（embedding API 调用是真正的耗时操作）
-        const indexStats = await indexer.indexFiles(db, allToIndex, (completed, total) => {
-          // 将 embedding 批次进度映射到 45-99 区间（保留 100 给最终完成）
-          const progress = 45 + Math.floor((completed / total) * 54);
-          options.onProgress?.(progress, 100, `正在生成向量嵌入... (${completed}/${total} 批次)`);
-        });
+        const indexStats = await indexer.indexFiles(
+          db,
+          allToIndex,
+          (completed, total) => {
+            // 将 embedding 批次进度映射到 45-99 区间（保留 100 给最终完成）
+            const progress = 45 + Math.floor((completed / total) * 54);
+            options.onProgress?.(progress, 100, `正在生成向量嵌入... (${completed}/${total} 批次)`);
+          },
+          { forceReindex },
+        );
         stats.vectorIndex = {
           indexed: indexStats.indexed,
           deleted: indexStats.deleted,

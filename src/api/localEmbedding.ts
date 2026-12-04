@@ -179,6 +179,8 @@ function describeLoadError(
 }
 
 export class LocalEmbeddingClient implements EmbeddingProvider {
+  /** 本机 CPU 推理只与上一批落盘 I/O 重叠，避免同时跑多个推理任务争抢算力 */
+  readonly preferredPipelinePrefetch = 1;
   private readonly config: LocalEmbeddingConfig;
   private loaded: Promise<LoadedLocalModel> | null = null;
 
