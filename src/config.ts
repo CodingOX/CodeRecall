@@ -71,13 +71,18 @@ RERANK_TOP_N=20
 # 显式包含模式（可选，逗号分隔；仅用于放行未知扩展名）
 # INCLUDE_PATTERNS=**/*.prompt,**/*.cue
 
-# --- 自建 GPU 服务示例（Apple Silicon MLX 推荐 Qwen3-Embedding-0.6B）---
+# --- 自建 GPU 服务示例（Apple Silicon MLX 推荐 Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B）---
 # EMBEDDINGS_BASE_URL=http://127.0.0.1:18080/v1/embeddings
 # EMBEDDINGS_MODEL=Qwen/Qwen3-Embedding-0.6B
 # EMBEDDINGS_DIMENSIONS=1024
 # EMBEDDINGS_RATE_PROFILE=local
 # EMBEDDINGS_BATCH_SIZE=20
 # EMBEDDINGS_QUERY_PREFIX=auto
+#
+# 可选本地 MLX Reranker（免填 RERANK_API_KEYS）：
+# RERANK_BASE_URL=http://127.0.0.1:18082/v1/rerank
+# RERANK_MODEL=Qwen/Qwen3-Reranker-0.6B
+# RERANK_TOP_N=10
 #
 # --- 自建通用 GPU 示例（llama-server + bge-m3-Q8_0，兼容线上 1024 维空间）---
 # EMBEDDINGS_BASE_URL=http://127.0.0.1:18081/v1/embeddings

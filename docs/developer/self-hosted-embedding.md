@@ -33,20 +33,30 @@ uv venv --python 3.12 ~/.coderecall/local-server/.venv
 uv pip install --python ~/.coderecall/local-server/.venv/bin/python \
   mlx mlx-embeddings transformers tokenizers certifi numpy fastapi uvicorn
 cp scripts/local-server/mlx_embedding_server.py ~/.coderecall/local-server/
+cp scripts/local-server/mlx_rerank_server.py ~/.coderecall/local-server/
 ```
 
 ### 2. 启动服务（可传本地模型目录或 HF 仓库 ID）
 
 ```bash
+# Embedding 服务（18080）
 ~/.coderecall/local-server/.venv/bin/python \
   ~/.coderecall/local-server/mlx_embedding_server.py \
   --model Qwen/Qwen3-Embedding-0.6B \
   --quantize 8bit \
   --host 127.0.0.1 \
   --port 18080
+
+# （可选）全本地千问 Rerank 服务（18082）
+~/.coderecall/local-server/.venv/bin/python \
+  ~/.coderecall/local-server/mlx_rerank_server.py \
+  --model Qwen/Qwen3-Reranker-0.6B \
+  --quantize 8bit \
+  --host 127.0.0.1 \
+  --port 18082
 ```
 
-> 可将上述命令写入 `~/Library/LaunchAgents/com.coderecall.mlx-embedding.plist` 实现 macOS 开机自启。
+> 可将上述命令分别写入 `~/Library/LaunchAgents/com.coderecall.mlx-embedding.plist` 与 `~/Library/LaunchAgents/com.coderecall.mlx-rerank.plist` 实现 macOS 开机自启。
 
 ### 3. 修改 `~/.coderecall/.env`
 
@@ -57,6 +67,11 @@ EMBEDDINGS_DIMENSIONS=1024
 EMBEDDINGS_RATE_PROFILE=local
 EMBEDDINGS_BATCH_SIZE=20
 EMBEDDINGS_QUERY_PREFIX=auto
+
+# 可选本地 MLX Reranker（无需填 RERANK_API_KEYS）
+RERANK_BASE_URL=http://127.0.0.1:18082/v1/rerank
+RERANK_MODEL=Qwen/Qwen3-Reranker-0.6B
+RERANK_TOP_N=10
 ```
 
 > 若之前使用 `BAAI/bge-m3`，切换模型后 CodeRecall 会在下次 `coderecall index .` 时自动检测到向量空间变化并重建索引。
