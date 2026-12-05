@@ -380,5 +380,3 @@ timeout 60s pnpm test
 <p align="center">
   <sub>Made with ❤️ for AI-assisted coding</sub>
 </p>
-
-[![Star History Chart](https://starchart.cc/CodingOX/CodeRecall.svg)](https://starchart.cc/CodingOX/CodeRecall)
