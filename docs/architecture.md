@@ -22,12 +22,12 @@ flowchart TD
     subgraph UserInteraction ["👤 User & Interface Layer"]
         direction TB
         User1(["👨‍💻 Developer (CLI)"])
-        User2(["🤖 AI Agent (MCP)"])
-        CLI_Entry["🖥️ CLI Entry<br/>(cac: index/search/tune)"]:::entry
-        MCP_Server["🔌 MCP Server<br/>(codebase-retrieval)"]:::entry
-        
+        User2(["🤖 AI Agent (Skill)"])
+        Skill_Guard["🛡️ Skill Guard Script<br/>(coderecall-search.mjs · 30s Timeout + Fallback)"]:::entry
+        CLI_Entry["🖥️ CLI Entry<br/>(cac: index / search / model / doctor / tune)"]:::entry
+
         User1 --> CLI_Entry
-        User2 --> MCP_Server
+        User2 --> Skill_Guard --> CLI_Entry
     end
 
     %% --- 2. Core Orchestration (核心流程编排) ---
@@ -37,10 +37,8 @@ flowchart TD
         SearchController["🔍 SearchService<br/>Retrieval Pipeline Manager"]:::core
     end
 
-    CLI_Entry -->|"index"| IndexerController
+    CLI_Entry -->|"index / auto-index"| IndexerController
     CLI_Entry -->|"search"| SearchController
-    MCP_Server -->|"1. auto-index"| IndexerController
-    MCP_Server -->|"2. query"| SearchController
 
     %% --- 3. Indexing Pipeline (索引构建流水线) ---
     subgraph IndexingPipeline ["📥 Indexing Pipeline (Scanner & Chunking)"]
@@ -50,7 +48,7 @@ flowchart TD
         Processor["⏱️ Processor<br/>(xxhash file diffing)"]:::pipeline
         
         Splitter["🔪 SemanticSplitter<br/>(AST Dual-Text, Gap-Aware)"]:::logic
-        Runtimes["🧩 Language Runtimes<br/>(TS, Java, Rust, Kotlin, Builtin Ts25)"]:::runtime
+        Runtimes["🧩 Language Runtimes<br/>(Builtin JS/Py/Go + 10 Optional Plugins)"]:::runtime
         
         Crawler --> Filter --> Processor --> Splitter
         Runtimes -.->|"Tree-Sitter Parsers"| Splitter
@@ -71,7 +69,7 @@ flowchart TD
     %% --- 5. Retrieval Pipeline (检索分析流水线) ---
     subgraph RetrievalPipeline ["📤 Retrieval Pipeline (Search & Pack)"]
         direction TB
-        Recall["🎯 Dual Recall<br/>(Vector + SQLite FTS5)"]:::pipeline
+        Recall["🎯 Dual Recall<br/>(Vector + SQLite FTS5 + PathRecall)"]:::pipeline
         RRF["⚖️ RRF Fusion<br/>(Reciprocal Rank Fusion)"]:::pipeline
         Reranker["🧠 Rerank & Smart TopK<br/>(Anchor, Floor, Delta Guard)"]:::logic
         
@@ -91,22 +89,22 @@ flowchart TD
     LanceDB & SQLite ==>|"Vector / Text Search"| Recall
     SQLite ==>|"Reverse Lookup Definitions"| E3
 
-    %% --- 6. External APIs (外部服务接入) ---
-    subgraph ExternalAPI ["🌐 External Services (Multi-Key Rotation)"]
+    %% --- 6. Model Providers (三模式模型推理层) ---
+    subgraph ModelProviders ["⚡ Flexible Model Providers (Embedding & Rerank)"]
         direction TB
-        EmbedAPI["🔢 Embedding API<br/>(HTTP Client)"]:::ext
-        RerankAPI["🏆 Reranker API<br/>(Cross-Encoder)"]:::ext
+        EmbedProvider["🔢 Embedding Provider<br/>(Cloud API / Local GPU MLX·llama.cpp / Built-in CPU ONNX)"]:::ext
+        RerankProvider["🏆 Reranker Provider<br/>(Cloud API / Local GPU MLX·llama.cpp)"]:::ext
     end
 
-    IndexerController -.->|"Embed chunks"| EmbedAPI
-    Recall -.->|"Embed query"| EmbedAPI
-    Reranker -.->|"Score (Query, Chunk)"| RerankAPI
+    IndexerController -.->|"Embed chunks"| EmbedProvider
+    Recall -.->|"Embed query"| EmbedProvider
+    Reranker -.->|"Score (Query, Chunk)"| RerankProvider
 
     %% --- 布局对齐线 (不可见连线，用于强制上下瀑布流布局，避免左右铺开) ---
     CLI_Entry ~~~ IndexerController
     IndexerController ~~~ Crawler
     Splitter ~~~ LanceDB
-    Packer ~~~ EmbedAPI
+    Packer ~~~ EmbedProvider
 ```
 
 ## 🔑 核心模块解析
@@ -116,7 +114,7 @@ flowchart TD
 * **自愈更新 (Self-healing)**：`Indexer` 使用“先插新后删旧”的单调更新策略，杜绝索引黑洞。
 
 ### 2. **Semantic Splitter 语义分块**
-* 基于 Tree-sitter 可插拔架构实现代码解析。
+* 基于 Tree-sitter 可插拔架构实现代码解析（主包内置 JS / Python / Go，另有 10 门默认可选语言插件随主包安装与惰性加载）。
 * 创新的 **Dual-Text** 与 **Gap-Aware** 机制确保分块既保证语义完整，又不丢失中间状态。
 
 ### 3. **Smart TopK 截断控制**
@@ -130,6 +128,11 @@ flowchart TD
 * `E1 邻居扩展`：代码物理位置上的相邻切片（上/下文）。
 * `E2 面包屑补全`：逻辑前缀匹配补充（如类名/命名空间结构）。
 * `E3 Import 依赖扩展`：跨文件的跨依赖定义解析。
+
+### 5. **灵活模型推理与隐私边界**
+* **云端 API**：支持 OpenAI 兼容 Embedding / Reranker 接口与多 Key 轮转（默认免费 `BAAI/bge-m3`，可进阶 `Qwen3` 系列获得更好代码检索效果）。
+* **自建本地 GPU 服务**：支持 Apple Silicon MLX 与跨平台 `llama.cpp` 同时本地化 Embedding 与 Reranker，实现 100% 全本地不出网闭环（见 [自建本地 GPU 服务指南](developer/self-hosted-embedding.md)）。
+* **内置 CPU 模型兜底**：通过 `EMBEDDINGS_PROVIDER=local` 使用内置 ONNX CPU 模型；仅将 Embedding 留在本地，Reranker 仍需远程或自建服务。
 
 > [!TIP]
 > **日常排查与优化**
