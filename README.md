@@ -8,49 +8,38 @@
   <em>Semantic Code Retrieval for AI Agents — Hybrid Search • Graph Expansion • Token-Aware Packing</em>
 </p>
 
+AI 助手只靠 `grep` / `ls` 盲查代码库时，容易读偏文件、漏掉跨文件调用链并浪费大量 Token。**CodeRecall** 在本地构建 AST 语义索引，通过「**向量 + 词法混合召回 → 重排过滤 → 调用关系扩展 → Token 感知打包**」，一步交付精炼、完整且可追溯的代码上下文。
+
+<p align="center">
+  <img src="docs/architecture.png" alt="CodeRecall 架构概览" width="840" />
+</p>
+
 > **致谢**：本项目基于 [hsingjui/ContextWeaver](https://github.com/hsingjui/ContextWeaver) 修改和扩展而来。衷心感谢原作者 [hsingjui](https://github.com/hsingjui) 的开创性工作与开源精神，为 CodeRecall 打下了坚实基础。我们将在此基础上持续演进，为 AI 辅助编码社区提供更完善的代码库上下文检索体验。
 
 ---
 
-**CodeRecall** 是一个面向 AI 代码助手的语义检索引擎。它把代码库索引成可检索的语义上下文，并通过混合搜索（向量 + 词法）、上下文扩展和 Token 感知打包，把更完整、更相关的代码片段交给 LLM。
+## ✨ 为什么选择 CodeRecall
 
-<p align="center">
-  <img src="docs/architecture.png" alt="CodeRecall 架构概览" width="800" />
-</p>
+- **懂语义也懂精确符号**：向量召回理解自然语言意图，SQLite FTS5 精确匹配函数名与标识符，经 RRF 融合、Rerank 与 Smart TopK 剔除低分噪音。
+- **不只命中孤立几行**：通过三阶段上下文扩展（同文件邻居 E1、面包屑结构 E2、跨文件 Import 依赖 E3）自动补齐关联代码，并在 Token 预算内合并相邻片段。
+- **13 门语言开箱即用**：主包内置 JavaScript、Python、Go，其余 10 门语言插件（TypeScript、Kotlin、Java、Rust、C、C++、C#、PHP、Ruby、Swift）通过 `optionalDependencies` 随主包自动安装与加载；未支持语言自动回退纯文本分片。
+- **自动增量，平时零维护**：基于 `xxhash` 检测文件变更，每次检索前按需增量更新，也支持挂载异步 Git Hook 在提交或切分支后后台静默刷新。
+- **接入灵活，隐私可控**：支持云端免费起步与 Qwen3 效果进阶，也支持 Apple Silicon MLX / `llama.cpp` 自建本地 GPU 全本地不出网闭环，并提供内置 CPU 模型离线兜底。
 
-## ✨ 核心特性
+## 🚀 3 分钟快速上手
 
-- **混合检索**：向量召回理解语义，FTS 召回匹配函数名、类名等精确术语，并通过 RRF 融合。
-- **AST 语义分片**：主包内置 JavaScript、Python、Go，其余 10 门语言插件（TypeScript、Kotlin、Java、Rust、C、C++、C#、PHP、Ruby、Swift）通过 `optionalDependencies` 随主包默认自动安装与加载；未安装或未支持语言自动回退为纯文本分片。
-- **上下文扩展**：支持同文件邻居、面包屑补全、导入文件扩展，减少只命中孤立片段的问题。
-- **Token 感知打包**：合并相邻片段，控制上下文预算，避免输出过散或过长。
-- **CLI + MCP 双入口**：既能作为命令行工具独立检索，也能作为 MCP Server 接入 Claude、Codex 等客户端。
-- **本地 Embedding**：可选用本机 CPU 模型做向量化。默认仍走远程 API；切换模型后，下一次索引会按向量空间自动重建。
+### 第 1 步：安装
 
-## 📦 安装
-
-### 环境要求
-
-- Node.js >= 20 且 < 25（推荐 Node.js 22 LTS，Node 24 可用）
-- npm >= 10
-
-### 安装主包
+**环境要求**：Node.js >= 20 且 < 25（推荐 Node.js 22 LTS，Node 24 可用）、npm >= 10。
 
 ```bash
 npm install -g @alistar.max/coderecall
+coderecall --version   # 或使用别名 cr --version
 ```
 
-### 默认语言支持（开箱即用）
+> 13 门语言默认随主包开箱即用（详见文末「[🌍 多语言支持](#-多语言支持)」）。其中 `tree-sitter-kotlin` 当前上游未提供预编译二进制，若本机缺少 C++ 编译工具，npm/pnpm 会自动跳过该可选包而不阻断主包安装，Kotlin 自动回退为纯文本分片；特殊隔离环境可单独补装 `@alistar.max/coderecall-lang-<lang>`。
 
-安装主包后，下列语言默认具备 AST 分片能力，无需再手动逐个安装语言插件：
-
-- **主包内置**：JavaScript、Python、Go
-- **默认可选插件（随主包自动安装加载）**：TypeScript、Kotlin、Java、Rust、C、C++、C#、PHP、Ruby、Swift
-
-> 10 个语言插件通过主包的 `optionalDependencies` 自动安装与发现，保持独立包边界并按需惰性加载。其中 `tree-sitter-kotlin` 当前上游未提供预编译二进制，若用户本机缺少 C++ 编译工具，npm/pnpm 会自动跳过该可选包而不阻断主包安装，对应语言自动回退为纯文本分片（仍可正常索引与搜索）。
-> 如在特殊隔离环境中需要单独补装某门语言，也可执行 `npm install -g @alistar.max/coderecall-lang-<lang>`。
-
-## ⚙️ 初始化配置
+### 第 2 步：初始化与模型配置
 
 ```bash
 coderecall init
@@ -58,43 +47,88 @@ coderecall init
 cr init
 ```
 
-初始化后编辑 `~/.coderecall/.env`，填写 6 个必需变量：
+执行后会生成 `~/.coderecall/.env`（若已存在则不覆盖）。根据你的代码隐私要求与硬件条件选择一种接入方案：
 
-> **API Key 获取**：推荐到 [硅基流动（SiliconFlow）](https://cloud.siliconflow.cn/me/account/ak) 注册账户，完成实名认证 创建免费的 Key 就可以了。用量较大时可认证多个账户，每个账户创建一个Key，利用 `逗号分隔` 实现请求级轮转，避免触发频率限制。
+| 方案 | 适用场景 | 推荐模型 | 数据去向 | 费用 / 前提 |
+| :--- | :--- | :--- | :--- | :--- |
+| **云端 API（默认免费起步）** | 快速体验、零成本上手 | `BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` | 切片外发云端 | `init` 默认模板，免费额度起步 |
+| **云端 API（进阶更佳）** | 追求更强代码语义检索效果 | `Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B` | 切片外发云端 | 极低按量计费（新用户赠金可用） |
+| **自建本地 GPU 服务** | Apple Silicon / 独显、私有代码零外泄 | `Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`（MLX）或 `bge-m3`（`llama.cpp`） | **全本地 / 内网不出网** | 零 API 费用，本机回环免填 Key |
+| **内置 CPU 模型** | 无 GPU 且小仓库纯离线兜底 | `qwen3-embedding-0.6b`（ONNX） | 索引本地，重排视配置 | Reranker 仍需远程或自建服务 |
+
+#### 方案一：云端 API（默认免费起步）
+
+> [!WARNING]
+> **代码隐私与合规风险提示**：使用云端 Embedding / Reranker API 时，代码库切片（源码片段、文件路径与注释）以及检索查询都会发送至第三方 API 服务商，存在被第三方记录日志、存储留存、收集甚至泄露的风险。
+> - **开源项目 / 非敏感个人代码**：可使用云端 API（请自行确认服务商的隐私与数据留存条款），并注意通过 `IGNORE_PATTERNS` 排除自定义敏感文件（默认已排除 `.env` / `.env.*`）。
+> - **公司私有仓库 / 商业核心代码 / 合规敏感项目**：**强烈建议采用下方「方案二：自建本地 GPU 服务」同时本地化 Embedding 与 Reranker**，确保代码 100% 不出本机或内网。
+
+前往 [硅基流动（SiliconFlow）](https://cloud.siliconflow.cn/me/account/ak) 注册账户并完成实名认证后即可创建免费 API Key；用量较大时可用英文逗号 `,` 分隔多个 Key 实现请求级轮转，避免触发频率限制。
+
+在 `~/.coderecall/.env` 中写入默认免费配置（与 `coderecall init` 生成的模板一致）：
 
 ```env
-# Embedding API（必需）
+# Embedding API（免费起步默认模型）
 EMBEDDINGS_API_KEYS=your-embedding-api-key
 EMBEDDINGS_BASE_URL=https://api.siliconflow.cn/v1/embeddings
 EMBEDDINGS_MODEL=BAAI/bge-m3
+EMBEDDINGS_DIMENSIONS=1024
 
-# Reranker API（必需）
+# Reranker API（免费起步默认模型）
 RERANK_API_KEYS=your-reranker-api-key
 RERANK_BASE_URL=https://api.siliconflow.cn/v1/rerank
 RERANK_MODEL=BAAI/bge-reranker-v2-m3
 ```
 
-其它可选变量（向量维度、本地模型、索引/限流档位、包含/忽略模式、多 Key 轮转、旧变量兼容等）详见 `docs/developer/developer-guide.md` 的"环境变量配置参考"小节。
+**效果进阶：升级至 Qwen3 系列（检索效果通常更好）**
 
-本地向量化走 CPU，不替换现有远程配置。在 `~/.coderecall/.env` 里设置 `EMBEDDINGS_PROVIDER=local` 后执行：
+`Qwen3-Embedding` 与 `Qwen3-Reranker` 原生支持 **32K 上下文**（`bge-m3` 为 8K），在代码语义理解与中英双语检索上通常明显优于上一代 BGE-M3。硅基流动上 Qwen3 系列为极低价按量计费（新用户赠送额度通常即可覆盖大量日常索引与检索），将上述模型配置替换为以下内容即可启用：
 
-```bash
-coderecall model list
-coderecall model install qwen3-embedding-0.6b
-coderecall model use qwen3-embedding-0.6b
+```env
+EMBEDDINGS_API_KEYS=your-embedding-api-key
+EMBEDDINGS_BASE_URL=https://api.siliconflow.cn/v1/embeddings
+EMBEDDINGS_MODEL=Qwen/Qwen3-Embedding-0.6B
+EMBEDDINGS_QUERY_PREFIX=auto
+
+RERANK_API_KEYS=your-reranker-api-key
+RERANK_BASE_URL=https://api.siliconflow.cn/v1/rerank
+RERANK_MODEL=Qwen/Qwen3-Reranker-0.6B
 ```
 
-可选模型还有 `embeddinggemma-300m` 和 `jina-embeddings-v2-base-code`。Reranker 仍然使用远程 API。切换向量空间后，下一次索引会自动重建。
+升级 Qwen3 时注意两点：
 
-## 📖 使用方法
+1. **务必保留 `EMBEDDINGS_QUERY_PREFIX=auto`**：Qwen3-Embedding 是指令感知模型，开启 `auto` 后会自动注入代码检索指令前缀以发挥最佳召回精度（未配置时默认为空）。
+2. **进阶 4B / 8B 维度对齐**：`0.6B` 原生即 `1024` 维，无需修改维度；若改用 `Qwen/Qwen3-Embedding-4B` 或 `8B`（可搭配同档位 `Qwen3-Reranker`），由于远程接口返回模型原生维度，**必须**同步设置 `EMBEDDINGS_DIMENSIONS=2560`（4B）或 `EMBEDDINGS_DIMENSIONS=4096`（8B）。切换模型后，下一次索引会自动重建。
 
-CodeRecall 提供两种使用方式，可根据你的 个人习惯 选择，推荐：Skill方式，更省 Token。
+#### 方案二：自建本地 GPU 服务（推荐私有仓库，全本地不出网）
 
-### 方式一：Skill 加载(✊推荐)
+- **Apple Silicon（MLX）**：仓库内置轻量 OpenAI 兼容服务脚本 [`scripts/local-server/mlx_embedding_server.py`](scripts/local-server/mlx_embedding_server.py) 与 [`scripts/local-server/mlx_rerank_server.py`](scripts/local-server/mlx_rerank_server.py)，推荐部署 `Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`；指向 `127.0.0.1` / `localhost` 等回环地址时免填 API Key，搭配 `EMBEDDINGS_RATE_PROFILE=local` 与 `EMBEDDINGS_QUERY_PREFIX=auto` 即可实现全本地零费用闭环。
+- **跨平台通用 GPU（`llama.cpp`）**：macOS / Linux / Windows 可通过 `llama-server` 托管 `bge-m3` 与 `bge-reranker-v2-m3`。
 
-1. 将**整个** `skills/coderecall-search/` 目录（包含 `SKILL.md` 与 `scripts/coderecall-search.mjs`，不要只复制单个 `SKILL.md`）复制到用户目录的 `~/.claude/skills/` 或 `~/.codex/skills/` 下（其他工具类似 `skills` 目录即可）。
+详细部署步骤与 `LaunchAgents` 自启配置见 [自建本地 GPU 服务指南](docs/developer/self-hosted-embedding.md)。
 
-2. [可选] 在项目或全局 `CLAUDE.md` / `AGENTS.md` 中添加引导提示词：
+#### 方案三：内置 CPU 模型（纯离线兜底）
+
+无 GPU 且仅处理小规模仓库时，可设置 `EMBEDDINGS_PROVIDER=local` 启用内置 ONNX CPU 模型（默认 `qwen3-embedding-0.6b`，注意本地模型 ID 为小写无 `Qwen/` 前缀；可选 `embeddinggemma-300m`、`jina-embeddings-v2-base-code`）。注意：**内置 CPU 模式仅将 Embedding 留在本地**；若 Reranker 仍指向云端 API，搜索时初筛命中的候选代码片段依然会发往云端。若要求全链路代码不出网，请采用方案二同时本地化 Embedding 与 Reranker。具体命令见下方「[内置 CPU 模型管理](#内置-cpu-模型管理)」。
+
+其它可选变量（向量维度、索引/限流档位、包含/忽略模式、多 Key 轮转等）详见 [开发者指南](docs/developer/developer-guide.md) 的「环境变量配置参考」小节。
+
+### 第 3 步：立刻试一次搜索
+
+进入任意代码仓库根目录，直接发起语义检索：
+
+```bash
+coderecall search --information-request "登录鉴权流程在哪里实现"
+```
+
+首次检索会自动触发全量索引，后续每次检索都会按文件 `xxhash` 自动增量同步变更。如果你想在终端里直观观察索引进度、限流或排查配置错误，也可以先手动执行一次 `coderecall index .`。
+
+### 第 4 步：接入 AI 编程助手（Skill 方式）
+
+通过 Skill 接入是最轻量、最稳定的方式：按需调用，不常驻占用对话上下文，且内置守护脚本提供 **30 秒硬超时**——首次建库超时后会自动脱钩转入后台继续建索引，并立即退化回原生检索工具，不阻塞日常对话。
+
+1. 将**整个** `skills/coderecall-search/` 目录（包含 `SKILL.md` 与 `scripts/coderecall-search.mjs`，不要只复制单个 `SKILL.md`）复制到 `~/.claude/skills/` 或 `~/.codex/skills/` 下（其它 Agent 工具放到对应的 `skills` 目录即可）。
+2. [可选] 在项目或全局 `CLAUDE.md` / `AGENTS.md` 中加入以下检索引导规则：
 
 ```markdown
 `coderecall-search` 是本地代码库语义检索的默认优先工具（通过 `scripts/coderecall-search.mjs` 守护脚本调用，内置 30 秒硬超时、超时自动转后台建索引与失败自动退化）：
@@ -113,56 +147,80 @@ CodeRecall 提供两种使用方式，可根据你的 个人习惯 选择，推�
 - 本会话该仓库已触发超时熔断或已确认工具不可用
 ```
 
-### 方式二：MCP 集成(不推荐)
+## 🖥️ 常用 CLI 命令
 
-> ⚠️ **已知限制**：MCP 模式下为长驻进程，其 VectorStore/Indexer 按 `projectId` 缓存的资源无容量上限。若同一 MCP 进程持续服务多个不同仓库，缓存会随项目数单调增长，可能导致连接数和内存占用不可预测。详见 `docs/developer/cache-and-lock-refactor-design-2026-06-02.md`。
->
-> 当前更推荐使用 **CLI 模式**（每次调用独立短生命周期进程，不存在此问题）。
-
-在 MCP 客户端（Claude、Codex、OpenCode 等）中配置 CodeRecall 作为 MCP Server，获得 `codebase-retrieval` 工具的完整检索能力。
-
-**Claude / OpenCode 配置：**
-
-```json
-{
-  "mcpServers": {
-    "@alistar.max/coderecall": {
-      "command": "coderecall",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-**Codex CLI 配置**（`~/.codex/config.toml`）：
-
-```toml
-[mcp_servers."@alistar.max/coderecall"]
-type = "stdio"
-command = "coderecall"
-args = ["mcp"]
-startup_timeout_sec = 20
-tool_timeout_sec = 30
-```
-
-### Skill vs MCP：自动增量更新与选型说明
-
-无论走 Skill / CLI 的 `coderecall search` 还是 MCP 的 `codebase-retrieval`，两者共用同一检索入口（`handleCodebaseRetrieval` → `ensureIndexed()`）：**每次检索前都会按文件 xxhash 自动执行增量索引**（首次完整建库，后续仅更新变更文件），日常开发无需每次手动提前更新。两者**均无后台文件监听（file watcher）或定时轮询更新**。
-
-| 对比维度 | Skill（`coderecall-search.mjs`） | MCP（`coderecall mcp`） |
+| 命令 | 作用 | 常用示例 |
 | :--- | :--- | :--- |
-| **增量更新时机** | **每次检索前自动增量**（按 xxhash 识别变更） | **完全一致**：每次工具调用前自动增量 |
-| **后台监听 / 定时更新** | 无 | **也无**（不会在写代码时静默更新） |
-| **首次全量 / 大批量变更容错** | **更稳**：内置 30 秒硬超时，超时后自动在后台脱钩执行 `coderecall index` 并立即降级原生工具，不阻塞对话 | **易阻塞**：无自动切后台降级，大改动时会阻塞当前工具调用直到客户端超时 |
-| **启动与上下文开销** | 按需触发，不常驻占用上下文；每次调用有数百毫秒子进程冷启动 | 进程常驻、无子进程冷启动，但工具 Schema 每轮常驻上下文 |
+| `coderecall init` | 生成 `~/.coderecall/.env` 配置模板 | `coderecall init`（别名 `cr init`） |
+| `coderecall index` | 手动构建或重建代码库索引 | `coderecall index . --force` |
+| `coderecall search` | 执行混合语义检索 | `coderecall search --information-request "..."` |
+| `coderecall model` | 管理内置 CPU ONNX 模型 | `coderecall model list` |
+| `coderecall doctor` | 检查并修复向量与 FTS 一致性 | `coderecall doctor . --repair` |
 
-**何时建议手动跑一次 `coderecall index .` 预热？**
-- **首次接入超大仓库**、**切换 Embedding 模型 / 向量空间**，或**切换分支一次变动数百上千个文件**时，建议先手动跑一次 `coderecall index .` 预热，避免首查等待或触发超时降级；
-- 如果希望在提交代码、`git pull` 或切分支后自动在后台补齐索引（完全不阻塞日常 Git 操作），可按下面方式挂载异步 Git Hook。
+### 语义搜索与过滤
 
-### 可选：Git Hook 后台异步自动索引（不阻塞提交）
+```bash
+# 最常用：纯语义搜索
+coderecall search --information-request "登录鉴权流程在哪里实现"
 
-#### 方式一：复制提示词让 AI 助手自动配置（推荐）
+# 仅搜索源码（排除 markdown/json/yaml/toml/xml 等非代码文件）
+coderecall search --information-request "错误处理与重试策略" --source-code-only
+
+# 限定语言范围，或指定仓库根目录
+coderecall search --information-request "数据库迁移逻辑" --include-languages "typescript,sql" --repo-path /path/to/repo
+
+# 仅在 100% 确定符号存在且需提权时，附加 --technical-terms
+coderecall search \
+  --information-request "登录鉴权流程在哪里实现" \
+  --technical-terms "AuthService,login,token"
+```
+
+- `--information-request`：必填，用自然语言描述代码功能、逻辑或行为。
+- `--technical-terms`：可选，逗号分隔精确术语；**仅 100% 确定符号存在时使用，不确定请留空**。
+- `--source-code-only` / `--include-languages` / `--exclude-languages`：按文件类别或语言过滤（`--include-languages` 与 `--exclude-languages` 不可有交集）。
+- `--repo-path`：可选，指定目标仓库根目录（默认当前目录）。
+
+### 索引构建与一致性检查
+
+```bash
+# 索引当前目录（或加 --force 强制重建）
+coderecall index .
+coderecall index /path/to/your/project --force
+
+# 检查向量索引与 FTS 索引一致性，并清理孤儿记录
+coderecall doctor /path/to/your/project
+coderecall doctor /path/to/your/project --repair
+```
+
+> `coderecall feedback`（检索反馈摘要）与 `coderecall tune`（离线调参）偏维护者/评测场景，详见 [开发者指南](docs/developer/developer-guide.md)。
+
+### 内置 CPU 模型管理
+
+默认使用远程 Embedding API；具备 Apple Silicon 或独立显卡时建议优先采用 [自建本地 GPU 服务](docs/developer/self-hosted-embedding.md)。无 GPU 环境下要改用内置 CPU ONNX 模型可执行：
+
+```bash
+coderecall model list
+coderecall model install qwen3-embedding-0.6b
+coderecall model use qwen3-embedding-0.6b
+coderecall model remove qwen3-embedding-0.6b --yes
+```
+
+可选内置模型包括 `qwen3-embedding-0.6b`（默认，1024 维）、`embeddinggemma-300m` 和 `jina-embeddings-v2-base-code`（注意与远程/MLX 模型名区分，内置 ID 为小写无 `Qwen/` 前缀）。`model use` 会将 `EMBEDDINGS_PROVIDER=local` 写入 `~/.coderecall/.env`，切换模型后将在下一次索引或检索时自动重建旧向量。
+
+### 日志与调试
+
+日志文件位于 `~/.coderecall/logs/app.YYYY-MM-DD.log`：
+
+```bash
+LOG_LEVEL=debug coderecall search --information-request "..."
+```
+
+## ⚡ 进阶：Git Hook 后台异步自动索引（不阻塞提交）
+
+平时检索前会自动增量更新，但如果你的仓库改动频繁、希望在 `git commit` / `git pull` / 切分支后立刻在后台静默补齐索引（完全不阻塞 Git 操作），可按需展开以下任一方式配置：
+
+<details>
+<summary>方式一：复制提示词让 AI 助手自动配置（推荐）</summary>
 
 直接复制下面这段提示词发给当前仓库里的 AI 编程助手（Claude Code / Codex / Cursor / Antigravity 等），它会自动适配你的仓库 Hook 目录、Node 环境（fnm/nvm/volta）与已有 Hook，安全完成配置：
 
@@ -188,7 +246,10 @@ tool_timeout_sec = 30
    - 完成后只输出：生效的 Hook 文件路径、探测到的 `coderecall` / `node` 路径、`git status` 是否干净，以及后台日志查看命令（`tail -f ~/.coderecall/logs/git-hook.log`）。
 ```
 
-#### 方式二：手动配置
+</details>
+
+<details>
+<summary>方式二：手动配置（post-commit / post-merge / post-checkout）</summary>
 
 在目标仓库根目录执行以下命令安装 `post-commit` Hook，每次提交完成后都会立即在后台异步触发 `coderecall index`：
 
@@ -232,154 +293,24 @@ chmod +x .git/hooks/post-merge
 chmod +x .git/hooks/post-checkout
 ```
 
+</details>
+
 **为什么不会阻塞或互相干扰？**
 - **零阻塞返回**：通过 `nohup ... </dev/null >>... 2>&1 &` 彻底断开标准输入/输出/错误流，无论是命令行还是 VS Code / IntelliJ 等 GUI 客户端都能立即完成提交。
 - **连续提交安全**：CodeRecall 内置按项目隔离的跨进程文件锁（`withLock`），短时间连续提交会安全串行增量更新，不会损坏 SQLite / LanceDB 索引。
 - **本地私有、不影响团队**：`.git/hooks/` 不受 Git 版本控制；若环境未安装 `coderecall`，脚本直接 `exit 0` 跳过。
 - **日志可观测**：后台增量日志追加写入 `~/.coderecall/logs/git-hook.log`，排查方便。
 
-
-## 🖥️ CLI 使用
-
-### 1) 查看版本
-
-```bash
-coderecall --version
-cr --version
-```
-
-### 2) 初始化配置
-
-```bash
-coderecall init
-```
-
-该命令会创建 `~/.coderecall/.env`。如果文件已存在，不会覆盖现有配置。
-
-### 3) 本地 Embedding 模型（可选）
-
-默认仍使用远程 Embedding API。要改用本机 CPU 模型：
-
-```bash
-coderecall model list
-coderecall model install qwen3-embedding-0.6b
-coderecall model use qwen3-embedding-0.6b
-coderecall model remove qwen3-embedding-0.6b --yes
-```
-
-可选模型还有 `embeddinggemma-300m` 和 `jina-embeddings-v2-base-code`。`model use` 会把 `EMBEDDINGS_PROVIDER=local` 写入 `~/.coderecall/.env`。Reranker 仍然走远程 API。换模型后不会立刻改索引，下一次 `index` 或搜索触发的自动索引会清掉旧向量并重建。
-
-### 4) 索引代码库
-
-```bash
-# 索引当前目录
-coderecall index .
-
-# 强制重建当前目录索引
-coderecall index . --force
-
-# 索引指定项目
-coderecall index /path/to/your/project --force
-```
-
-首次接入一个项目时，可直接执行 `coderecall search`，入口会自动触发首次全量索引。如果你想在终端里直观观察 Embedding 进度、429 限流和配置错误，也可以先手动跑一次 `--force`。
-
-### 5) 本地搜索
-
-```bash
-# 最常用：纯语义搜索
-coderecall search --information-request "登录鉴权流程在哪里实现"
-
-# 仅搜索源码（排除 markdown/json/yaml/toml/xml 等非代码文件）
-coderecall search --information-request "错误处理与重试策略" --source-code-only
-
-# 仅在 100% 确定符号存在且需提权时，附加 --technical-terms
-coderecall search \
-  --information-request "登录鉴权流程在哪里实现" \
-  --technical-terms "AuthService,login,token"
-```
-
-- `--information-request`：必填，自然语言描述代码功能/逻辑/行为。
-- `--technical-terms`：可选，精确术语（逗号分隔）；**仅 100% 确定符号存在时使用，不确定请留空**。
-- `--source-code-only` / `--include-languages` / `--exclude-languages`：按文件类别或语言过滤（`--include-languages` 与 `--exclude-languages` 不可有交集）。
-- `--repo-path`：可选，指定目标仓库根目录（默认当前目录）。
-
-### 6) 索引一致性检查
-
-```bash
-coderecall doctor /path/to/your/project
-coderecall doctor /path/to/your/project --repair
-```
-
-`doctor` 用于检查向量索引和 FTS 索引是否一致。`--repair` 会删除 FTS 中没有对应向量记录的孤儿数据。
-
-> `coderecall feedback`（检索反馈摘要）与 `coderecall tune`（离线调参）偏维护者/评测场景，详见 `docs/developer/developer-guide.md`。
-
-## ✅ 测试流程
-
-### 安装后冒烟
-
-```bash
-# 1) 确认 CLI 可执行
-coderecall --version
-
-# 2) 初始化并配置 API
-coderecall init
-
-# 3) [可选] 在目标仓库手动跑一次索引，便于直接在终端观察进度和限流
-#    可跳过：下一步 search 会自动触发首次全量索引
-cd /path/to/your/project
-coderecall index . --force
-
-# 4) 执行一次检索
-coderecall search \
-  --information-request "插件默认加载顺序在哪里定义" \
-  | tee /tmp/coderecall-smoke.txt
-
-# 5) 校验结果是否命中预期术语
-rg "PluginLoader|DEFAULT_PLUGIN_CANDIDATES" /tmp/coderecall-smoke.txt
-```
-
-### 开发者测试
-
-```bash
-# 构建
-pnpm build
-
-# 当前主测试流程
-pnpm test
-
-# Benchmark / 自动调参回归
-pnpm run test:benchmark
-
-# 单元 + Benchmark 汇总
-pnpm run test:unit:all
-
-# MCP E2E 冒烟
-pnpm run test:e2e:mcp
-
-# Skill 守护脚本单测
-node --test skills/coderecall-search/scripts/test_coderecall_search.mjs
-```
-
-如果在后台执行测试，建议给命令加超时，避免原生依赖安装、网络或 E2E 流程卡住：
-
-```bash
-timeout 60s pnpm test
-```
-
-macOS 默认没有 GNU `timeout` 时，可使用 `gtimeout`，或直接在任务运行器中配置 60s 超时。
-
 ## 🌍 多语言支持
 
-CodeRecall 当前采用“主包内置 + 默认可选插件 + 纯文本回退”能力模型：
+CodeRecall 采用「主包内置 + 默认可选插件 + 纯文本回退」能力模型：
 
-- 主包内置 AST：JavaScript、Python、Go
-- 默认可选插件 AST（随主包 `optionalDependencies` 自动安装与加载）：TypeScript、Kotlin、Java、Rust、C#、C++、Ruby、C、PHP、Swift
-- 跳过安装或未支持的语言：自动回退为纯文本分片，仍可索引、检索和返回上下文
+- **主包内置 AST**：JavaScript、Python、Go
+- **默认可选插件 AST**（随主包 `optionalDependencies` 自动安装与加载）：TypeScript、Kotlin、Java、Rust、C#、C++、Ruby、C、PHP、Swift
+- **跳过安装或未支持的语言**：自动回退为纯文本分片，仍可正常索引、检索与返回上下文
 
 | 语言 | 默认支持层级 | 插件包 | Import 解析 | 扩展名 |
-|------|--------------|------------|-------------|--------|
+| :--- | :--- | :--- | :---: | :--- |
 | JavaScript | 主包内置 | 内置 | ✅ | `.js`, `.jsx`, `.mjs` |
 | Python | 主包内置 | 内置 | ✅ | `.py` |
 | Go | 主包内置 | 内置 | ✅ | `.go` |
@@ -397,32 +328,40 @@ CodeRecall 当前采用“主包内置 + 默认可选插件 + 纯文本回退”
 
 C# Import 解析支持 `using`、`using static`、`global using`、别名导入，并兼容 `global::` 与 `@` 标识符写法。
 
-## ⚙️ 配置参考
+## 📚 更多文档与开发
 
-默认仍需填写 Embedding / Reranker 各 3 个必需变量（见"初始化配置"小节）。改用本地 Embedding 时，Embedding API 可以不填，Reranker 仍然必需。其它可选变量、旧变量兼容、高级限流覆盖等详见 `docs/developer/developer-guide.md` 的"环境变量配置参考"小节。
+- [架构设计详解](docs/architecture.md)：核心流水线、SemanticSplitter 与 GraphExpander 原理
+- [自建本地 GPU 服务指南](docs/developer/self-hosted-embedding.md)：MLX / `llama.cpp` 本地部署与指令前缀配置
+- [开发者指南](docs/developer/developer-guide.md)：完整环境变量参考、回归测试、离线 Benchmark 与自动调参
+- [发布流程](docs/release/local-manual-release.md)：维护者本地手动发版说明
 
-## 🧱 技术文档
-
-README 只保留安装、配置、CLI、MCP 和测试入口。更细的工程内容请看独立文档：
-
-- 开发者指南：`docs/developer/developer-guide.md`
-- 自建本地 GPU Embedding 服务（MLX / llama.cpp 与指令前缀配置）：`docs/developer/self-hosted-embedding.md`
-- 发布流程：`docs/release/local-manual-release.md`
-
-基础架构概览：
-
-```text
-索引: Crawler -> Processor -> SemanticSplitter -> Indexer -> VectorStore / SQLite
-搜索: Query -> Vector + FTS Recall -> RRF Fusion -> Rerank -> GraphExpander -> ContextPacker
-```
-
-## 🐛 日志与调试
-
-日志文件位于 `~/.coderecall/logs/app.YYYY-MM-DD.log`。
+<details>
+<summary>开发者常用测试与构建命令</summary>
 
 ```bash
-LOG_LEVEL=debug coderecall search --information-request "..."
+# 构建
+pnpm build
+
+# 语言支持与运行时回归
+pnpm test
+
+# Benchmark / 自动调参回归
+pnpm run test:benchmark
+
+# 单元 + Benchmark 汇总
+pnpm run test:unit:all
+
+# Skill 守护脚本单测
+node --test skills/coderecall-search/scripts/test_coderecall_search.mjs
 ```
+
+后台执行测试建议加上超时保护（macOS 默认无 GNU `timeout` 时可使用 `gtimeout`）：
+
+```bash
+timeout 60s pnpm test
+```
+
+</details>
 
 ## 📄 开源协议
 
@@ -433,9 +372,9 @@ LOG_LEVEL=debug coderecall search --information-request "..."
 - [missdeer](https://github.com/hsingjui/) - 原项目作者
 - [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) - 高性能语法解析
 - [LanceDB](https://lancedb.com/) - 嵌入式向量数据库
-- [MCP](https://modelcontextprotocol.io/) - Model Context Protocol
-- [SiliconFlow](https://siliconflow.cn/) - 推荐的 Embedding/Reranker API 服务
-- [LINUX DO](https://linux.do/) 社区朋友们的支持与反馈。
+- [SiliconFlow](https://siliconflow.cn/) - 推荐的 Embedding / Reranker API 服务
+- [LINUX DO](https://linux.do/) 社区朋友们的支持与反馈
+
 ---
 
 <p align="center">
