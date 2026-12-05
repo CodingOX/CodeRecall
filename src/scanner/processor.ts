@@ -14,6 +14,14 @@ import { getAllowedLanguages, getLanguage, isAllowedExtension } from './language
 const LARGE_FILE_DEGRADE_THRESHOLD = 100 * 1024;
 
 /**
+ * tree-sitter@0.21.x 原生绑定默认的解析缓冲区上限（字符数）
+ *
+ * 当输入文本长度 >= 32768 时，无参调用 parser.parse(content) 会抛出
+ * `Invalid argument`；显式传入更大的 bufferSize 可兼容 0.21.x / 0.22+ / 0.25+。
+ */
+const TREE_SITTER_DEFAULT_BUFFER_SIZE = 32 * 1024;
+
+/**
  * 已知扩展名最大可处理文件大小（字节）
  */
 const KNOWN_EXTENSION_MAX_FILE_SIZE = 500 * 1024;
@@ -315,7 +323,10 @@ async function processFile(
         addTiming(timing, 'parserLoadMs', Date.now() - parserLoadStartedAt);
         if (parser) {
           const astParseStartedAt = Date.now();
-          const tree = parser.parse(content);
+          const tree =
+            content.length >= TREE_SITTER_DEFAULT_BUFFER_SIZE
+              ? parser.parse(content, undefined, { bufferSize: content.length + 1024 })
+              : parser.parse(content);
           addTiming(timing, 'astParseMs', Date.now() - astParseStartedAt);
           const astSplitStartedAt = Date.now();
           chunks = getSplitter().split(tree, content, relPath, language);

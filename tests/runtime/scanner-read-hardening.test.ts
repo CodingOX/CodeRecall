@@ -288,3 +288,54 @@ test('detectBOM 优先识别 4 字节 UTF-32，processFiles 正确解码 UTF-16 
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('processFiles 对 >= 32768 字符的 Kotlin 文件显式扩大 bufferSize，正常走 AST 语义分片而不降级', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'coderecall-large-kotlin-'));
+  const ktPath = path.join(tempRoot, 'LargeKotlinService.kt');
+
+  const methods = Array.from(
+    { length: 850 },
+    (_, i) => `  // 中文计算方法注释 #${i}\n  fun compute${i}(input: Int): Int = input + ${i}`,
+  );
+  const content = ['package com.example.demo', '', 'class LargeKotlinService {', ...methods, '}', ''].join('\n');
+
+  assert.ok(content.length >= 32_768, `测试文本长度应 >= 32768，实际 ${content.length}`);
+  assert.ok(
+    Buffer.byteLength(content, 'utf8') <= 100 * 1024,
+    `测试文件字节数应 <= 100KB，实际 ${Buffer.byteLength(content, 'utf8')}`,
+  );
+
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    await fs.writeFile(ktPath, content, 'utf8');
+
+    const timing = createProcessTiming();
+    const results = await processFiles(tempRoot, [ktPath], new Map(), { timing });
+
+    assert.equal(
+      warnings.some((msg) => msg.includes('[Chunking] AST failed')),
+      false,
+      `不应出现 AST failed 警告: ${warnings.join('\n')}`,
+    );
+    assert.equal(results.length, 1);
+
+    const [result] = results;
+    assert.equal(result.status, 'added');
+    assert.equal(result.language, 'kotlin');
+    assert.ok(result.chunks.length > 0);
+    assert.ok(
+      result.chunks.some((chunk) => chunk.metadata.contextPath.length > 1),
+      '应生成包含 AST 语义上下文路径的分片',
+    );
+    assert.equal(timing.largeFallbackSplitMs, 0);
+    assert.equal(timing.fallbackSplitMs, 0);
+  } finally {
+    console.warn = originalWarn;
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
