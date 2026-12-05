@@ -253,3 +253,77 @@ test('documentPrefix 非空时应隔离 spaceId，并保持返回结果的原始
     },
   );
 });
+
+test('本地回环服务应请求并正确解码 base64 向量，公网地址保持 float 格式', async () => {
+  const encodeF32Base64 = (values: number[]) => {
+    const buf = Buffer.alloc(values.length * 4);
+    for (let i = 0; i < values.length; i++) {
+      buf.writeFloatLE(values[i], i * 4);
+    }
+    return buf.toString('base64');
+  };
+
+  const originalFetch = globalThis.fetch;
+  const capturedFormats: Array<string | undefined> = [];
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      input: string[];
+      encoding_format?: string;
+    };
+    capturedFormats.push(body.encoding_format);
+
+    return new Response(
+      JSON.stringify({
+        object: 'list',
+        data: body.input.map((_t, idx) => ({
+          object: 'embedding',
+          index: idx,
+          embedding:
+            body.encoding_format === 'base64'
+              ? encodeF32Base64([0.25 + idx, -0.5, 1.125])
+              : [0.25 + idx, -0.5, 1.125],
+        })),
+        model: 'test-model',
+        usage: { prompt_tokens: 4, total_tokens: 4 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    await withEnv(
+      {
+        EMBEDDINGS_BASE_URL: 'http://127.0.0.1:18080/v1/embeddings',
+        EMBEDDINGS_MODEL: 'Qwen/Qwen3-Embedding-0.6B',
+        EMBEDDINGS_RATE_PROFILE: 'local',
+      },
+      async () => {
+        const localClient = new EmbeddingClient(getEmbeddingConfig());
+        const out = await localClient.embedBatch(['a', 'b']);
+        assert.equal(capturedFormats[0], 'base64');
+        assert.equal(out.length, 2);
+        assert.ok(Math.abs(out[0].embedding[0] - 0.25) < 1e-6);
+        assert.ok(Math.abs(out[0].embedding[1] - -0.5) < 1e-6);
+        assert.ok(Math.abs(out[1].embedding[0] - 1.25) < 1e-6);
+        assert.ok(Math.abs(out[1].embedding[2] - 1.125) < 1e-6);
+      },
+    );
+
+    await withEnv(
+      {
+        EMBEDDINGS_API_KEYS: 'sk-remote-test',
+        EMBEDDINGS_BASE_URL: 'https://api.siliconflow.cn/v1/embeddings',
+        EMBEDDINGS_MODEL: 'BAAI/bge-m3',
+      },
+      async () => {
+        const remoteClient = new EmbeddingClient(getEmbeddingConfig());
+        const out = await remoteClient.embedBatch(['c']);
+        assert.equal(capturedFormats[1], 'float');
+        assert.deepEqual(out[0].embedding, [0.25, -0.5, 1.125]);
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

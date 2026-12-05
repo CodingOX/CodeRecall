@@ -430,3 +430,93 @@ test('遇到 503 服务过载时应自动退避重试并轮询下一个 key 成�
     globalThis.fetch = originalFetch;
   }
 });
+
+test('embedBatch 应按长度分批并在返回及 413 拆分后严格还原原始顺序与索引', async () => {
+  const client = new EmbeddingClient({ ...TEST_CONFIG, maxConcurrency: 1 });
+  const originalFetch = globalThis.fetch;
+  const sentBatches: string[][] = [];
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] };
+    const batch = Array.isArray(body.input) ? body.input : [];
+    sentBatches.push(batch);
+
+    // 对最长那一批触发一次 413，验证排序 + 二分拆批后的原始索引还原
+    if (batch.length > 1 && batch.some((item) => item.length >= 16)) {
+      return makeErrorResponse(413, 'HTTP 413');
+    }
+
+    return new Response(
+      JSON.stringify({
+        object: 'list',
+        data: batch.map((text, idx) => ({
+          object: 'embedding',
+          index: idx,
+          embedding: [text.length, idx, 0],
+        })),
+        model: TEST_CONFIG.model,
+        usage: { prompt_tokens: 10, total_tokens: 10 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const texts = [
+      'long-text-alpha-18', // len=18, orig=0
+      'a1', // len=2, orig=1
+      'mid-text-1', // len=10, orig=2
+      'b2', // len=2, orig=3
+      'long-text-beta-19!', // len=18, orig=4
+      'c3', // len=2, orig=5
+    ];
+    const results = await client.embedBatch(texts, 2);
+
+    // 排序后前三批应依次为最短、中等、最长
+    assert.deepEqual(sentBatches[0], ['a1', 'b2']);
+    assert.deepEqual(sentBatches[1], ['c3', 'mid-text-1']);
+    assert.deepEqual(sentBatches[2], ['long-text-alpha-18', 'long-text-beta-19!']);
+
+    assert.equal(results.length, texts.length);
+    assert.deepEqual(
+      results.map((r) => r.index),
+      [0, 1, 2, 3, 4, 5],
+    );
+    assert.deepEqual(
+      results.map((r) => r.text),
+      texts,
+    );
+    assert.deepEqual(
+      results.map((r) => r.embedding[0]),
+      texts.map((t) => t.length),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('并发槽位应严格按 FIFO 顺序唤醒，且无轮询等待延迟', async () => {
+  const client = new EmbeddingClient({ ...TEST_CONFIG, maxConcurrency: 1 });
+  const originalFetch = globalThis.fetch;
+  const startedOrder: string[] = [];
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] };
+    const batch = Array.isArray(body.input) ? body.input : [];
+    startedOrder.push(batch[0]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return makeSuccessResponse(batch.length);
+  }) as typeof fetch;
+
+  try {
+    const texts = ['item-0', 'item-1', 'item-2', 'item-3', 'item-4'];
+    const startedAt = Date.now();
+    await client.embedBatch(texts, 1);
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.deepEqual(startedOrder, texts);
+    assert.ok(elapsedMs < 180, `FIFO 唤醒不应引入 50ms 轮询开销，实际耗时 ${elapsedMs}ms`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

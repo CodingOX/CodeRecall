@@ -16,6 +16,7 @@ import {
   getEmbeddingConfig,
   getEmbeddingProvider,
   getLocalEmbeddingConfig,
+  isLoopbackUrl,
 } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { LocalEmbeddingClient } from './localEmbedding.js';
@@ -44,7 +45,24 @@ interface EmbeddingRequest {
 interface EmbeddingData {
   object: 'embedding';
   index: number;
-  embedding: number[];
+  embedding: number[] | string;
+}
+
+/** 将 OpenAI float 数组或 base64 little-endian float32 向量解码为 number[] */
+function decodeEmbeddingVector(raw: number[] | string): number[] {
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  const buf = Buffer.from(raw, 'base64');
+  if (buf.byteLength % 4 !== 0) {
+    throw new Error(`无效的 base64 float32 向量长度: ${buf.byteLength}`);
+  }
+  const count = buf.byteLength / 4;
+  const vector = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    vector[i] = buf.readFloatLE(i * 4);
+  }
+  return vector;
 }
 
 /** Embedding 响应体 */
@@ -272,6 +290,8 @@ class RateLimitController {
   private maxConcurrency: number;
   /** 当前活跃请求数 */
   private activeRequests = 0;
+  /** 严格 FIFO 并发槽位等待队列，避免轮询 sleep 导致插队与长尾阻塞 */
+  private concurrencyWaiters: Array<() => void> = [];
   /** 连续成功次数（用于渐进恢复并发） */
   private consecutiveSuccesses = 0;
   /** 当前退避时间（毫秒） */
@@ -316,10 +336,25 @@ class RateLimitController {
     this.estimatedTokensPerRequest = estimatedTokensPerRequest ?? 4000;
   }
 
+  /** 按 FIFO 顺序唤醒并发槽位等待者 */
+  private dispatchWaiters(): void {
+    while (
+      !this.isPaused &&
+      this.activeRequests < this.currentConcurrency &&
+      this.concurrencyWaiters.length > 0
+    ) {
+      const next = this.concurrencyWaiters.shift();
+      if (next) {
+        this.activeRequests++;
+        next();
+      }
+    }
+  }
+
   /**
    * 获取执行槽位
    *
-   * 先通过令牌桶主动控速（RPM + TPM），再检查并发槽位。
+   * 先通过令牌桶主动控速（RPM + TPM），再按 FIFO 队列获取并发槽位。
    * 令牌桶等待期间不占用并发槽位，避免空等浪费。
    */
   async acquire(): Promise<void> {
@@ -335,16 +370,19 @@ class RateLimitController {
       this.totalTokenBucketWaitMs += tpmWaitMs;
     }
 
-    // 等待并发槽位
-    while (this.activeRequests >= this.currentConcurrency) {
-      await sleep(50);
-      // 再次检查是否暂停（可能在等待期间触发了 429）
-      if (this.pausePromise) {
-        await this.pausePromise;
-      }
+    if (
+      !this.isPaused &&
+      this.activeRequests < this.currentConcurrency &&
+      this.concurrencyWaiters.length === 0
+    ) {
+      this.activeRequests++;
+      return;
     }
 
-    this.activeRequests++;
+    await new Promise<void>((resolve) => {
+      this.concurrencyWaiters.push(resolve);
+      this.dispatchWaiters();
+    });
   }
 
   /**
@@ -427,6 +465,7 @@ class RateLimitController {
         { previousConcurrency: prev, newConcurrency: this.currentConcurrency },
         '速率限制：长时间稳定，跳回全速',
       );
+      this.dispatchWaiters();
       return;
     }
 
@@ -446,6 +485,8 @@ class RateLimitController {
     ) {
       this.backoffMs = Math.max(this.minBackoffMs, this.backoffMs / 2);
     }
+
+    this.dispatchWaiters();
   }
 
   /**
@@ -454,6 +495,7 @@ class RateLimitController {
   releaseFailure(): void {
     this.activeRequests = Math.max(0, this.activeRequests - 1);
     // 普通失败不重置成功计数
+    this.dispatchWaiters();
   }
 
   /**
@@ -463,6 +505,7 @@ class RateLimitController {
   releaseForRetry(): void {
     this.activeRequests = Math.max(0, this.activeRequests - 1);
     this.consecutiveSuccesses = 0;
+    this.dispatchWaiters();
   }
 
   /**
@@ -514,6 +557,7 @@ class RateLimitController {
     this.isPaused = false;
     this.pausePromise = null;
     resumeResolve();
+    this.dispatchWaiters();
 
     logger.info(
       { waitMs: this.backoffMs, currentConcurrency: this.currentConcurrency },
@@ -725,35 +769,52 @@ export class EmbeddingClient {
       return [];
     }
 
-    // 将文本分批
-    const batches: string[][] = [];
-    for (let i = 0; i < preparedTexts.length; i += batchSize) {
-      batches.push(preparedTexts.slice(i, i + batchSize));
+    // 超过单批上限时按文本长度稳定排序再切批，降低短长混排导致的 padding 计算浪费
+    const sortedIndices = Array.from({ length: preparedTexts.length }, (_, i) => i);
+    if (preparedTexts.length > batchSize) {
+      sortedIndices.sort((a, b) => preparedTexts[a].length - preparedTexts[b].length);
+    }
+
+    const batches: Array<{ texts: string[]; origIndices: number[] }> = [];
+    for (let i = 0; i < sortedIndices.length; i += batchSize) {
+      const origIndices = sortedIndices.slice(i, i + batchSize);
+      batches.push({
+        texts: origIndices.map((idx) => preparedTexts[idx]),
+        origIndices,
+      });
     }
 
     // 创建进度追踪器（传入外部回调）
     const progress = new ProgressTracker(batches.length, onProgress);
     const controller = new AbortController();
+    const abortAll = () => controller.abort();
 
     try {
       // 使用速率限制控制器处理各批次
       const batchResults = await Promise.all(
-        batches.map((batch, batchIndex) =>
-          this.processWithRateLimit(batch, batchIndex * batchSize, progress, controller.signal),
+        batches.map((batch) =>
+          this.processWithRateLimit(
+            batch.texts,
+            batch.origIndices,
+            progress,
+            controller.signal,
+            abortAll,
+          ),
         ),
       );
 
       // 输出完成统计
       progress.complete();
 
-      // 扁平化结果并还原原始文本
-      const flat = batchResults.flat();
-      if (originalTexts !== preparedTexts) {
-        for (const item of flat) {
-          item.text = originalTexts[item.index];
+      // 按原始索引还原顺序与原始文本
+      const ordered = new Array<EmbeddingResult>(preparedTexts.length);
+      for (const batch of batchResults) {
+        for (const item of batch) {
+          ordered[item.index] =
+            originalTexts !== preparedTexts ? { ...item, text: originalTexts[item.index] } : item;
         }
       }
-      return flat;
+      return ordered;
     } catch (err) {
       controller.abort();
       progress.cancel();
@@ -766,9 +827,10 @@ export class EmbeddingClient {
    */
   private async processWithRateLimit(
     texts: string[],
-    startIndex: number,
+    origIndices: number[],
     progress: ProgressTracker,
     signal?: AbortSignal,
+    abortAll?: () => void,
   ): Promise<EmbeddingResult[]> {
     const MAX_NETWORK_RETRIES = 3;
     const INITIAL_RETRY_DELAY_MS = 1000;
@@ -811,7 +873,7 @@ export class EmbeddingClient {
       try {
         const result = await this.processBatch(
           texts,
-          startIndex,
+          origIndices,
           progress,
           signal,
           currentApiKey,
@@ -882,6 +944,8 @@ export class EmbeddingClient {
             rateLimiter.releaseForRetry();
             networkRetries = 0;
           } else {
+            // 释放并发槽位前先触发全批取消，防止 FIFO 队列在微任务内唤醒后续批次发出冗余请求
+            abortAll?.();
             rateLimiter.releaseFailure();
             throw err;
           }
@@ -891,6 +955,8 @@ export class EmbeddingClient {
           const splitIndex = Math.ceil(texts.length / 2);
           const leftTexts = texts.slice(0, splitIndex);
           const rightTexts = texts.slice(splitIndex);
+          const leftIndices = origIndices.slice(0, splitIndex);
+          const rightIndices = origIndices.slice(splitIndex);
 
           // 一个批次拆分为两个批次，总数 +1
           progress.expandTotal(1);
@@ -907,18 +973,21 @@ export class EmbeddingClient {
 
           const leftResults = await this.processWithRateLimit(
             leftTexts,
-            startIndex,
+            leftIndices,
             progress,
             signal,
+            abortAll,
           );
           const rightResults = await this.processWithRateLimit(
             rightTexts,
-            startIndex + leftTexts.length,
+            rightIndices,
             progress,
             signal,
+            abortAll,
           );
           return [...leftResults, ...rightResults];
         } else {
+          abortAll?.();
           rateLimiter.releaseFailure();
 
           if (isNetworkError || isTransientServerError) {
@@ -1071,7 +1140,7 @@ export class EmbeddingClient {
    */
   private async processBatch(
     texts: string[],
-    startIndex: number,
+    origIndices: number[],
     progress: ProgressTracker,
     signal: AbortSignal | undefined,
     apiKey: string,
@@ -1080,7 +1149,8 @@ export class EmbeddingClient {
     const requestBody: EmbeddingRequest = {
       model: this.config.model,
       input: texts,
-      encoding_format: 'float',
+      // 本机回环服务启用 base64 传输，省去大批量浮点 JSON 序列化开销
+      encoding_format: isLoopbackUrl(this.config.baseUrl) ? 'base64' : 'float',
     };
 
     const headers: Record<string, string> = {
@@ -1114,8 +1184,8 @@ export class EmbeddingClient {
 
     const results: EmbeddingResult[] = data.data.map((item) => ({
       text: texts[item.index],
-      embedding: item.embedding,
-      index: startIndex + item.index,
+      embedding: decodeEmbeddingVector(item.embedding),
+      index: origIndices[item.index],
     }));
 
     // 记录批次完成（进度追踪器会定时输出）
