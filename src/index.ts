@@ -96,10 +96,7 @@ cli
   .option('-f, --force', '强制重新索引')
   .option('--coalesce', '若同仓已有索引进程运行，仅写补扫标记并立即退出，避免 Hook 进程堆积')
   .action(
-    async (
-      targetPath: string | undefined,
-      options: { force?: boolean; coalesce?: boolean },
-    ) => {
+    async (targetPath: string | undefined, options: { force?: boolean; coalesce?: boolean }) => {
       const rootPath = targetPath ? path.resolve(targetPath) : process.cwd();
       const projectId = generateProjectId(rootPath);
 

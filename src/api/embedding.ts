@@ -609,10 +609,7 @@ class RateLimitController {
     resumeResolve();
     this.dispatchWaiters();
 
-    logger.info(
-      { waitMs, currentConcurrency: this.currentConcurrency },
-      '速率限制：恢复请求',
-    );
+    logger.info({ waitMs, currentConcurrency: this.currentConcurrency }, '速率限制：恢复请求');
   }
 
   /**
