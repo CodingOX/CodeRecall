@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRequestSignal, EmbeddingClient } from '../../src/api/embedding.js';
+import { createRequestSignal, EmbeddingClient, resetRateLimitController } from '../../src/api/embedding.js';
 
 const TEST_CONFIG = {
   apiKey: 'test-api-key',
@@ -518,5 +518,87 @@ test('并发槽位应严格按 FIFO 顺序唤醒，且无轮询等待延迟', as
     assert.ok(elapsedMs < 180, `FIFO 唤醒不应引入 50ms 轮询开销，实际耗时 ${elapsedMs}ms`);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('收到 429 与 Retry-After 时应减半并发并按 Retry-After 快速退避重试成功', async () => {
+  resetRateLimitController();
+  const client = new EmbeddingClient({
+    ...TEST_CONFIG,
+    apiKey: 'retry-after-key',
+    apiKeys: ['retry-after-key'],
+    maxConcurrency: 4,
+  });
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+
+  globalThis.fetch = (async () => {
+    calls++;
+    if (calls === 1) {
+      return new Response(
+        JSON.stringify({
+          error: { message: 'server busy: embedding queue full', code: 'queue_full' },
+        }),
+        {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '0.2' },
+        },
+      );
+    }
+    return makeSuccessResponse(1);
+  }) as typeof fetch;
+
+  try {
+    const start = Date.now();
+    const res = await client.embedBatch(['q1'], 1);
+    const elapsedMs = Date.now() - start;
+
+    assert.equal(res.length, 1);
+    assert.equal(calls, 2);
+    assert.equal(
+      client.getRateLimiterStatus().currentConcurrency,
+      2,
+      '429 背压后有效并发应从 4 减半到 2',
+    );
+    assert.ok(elapsedMs < 1500, `应遵循 Retry-After 快速恢复而非死等 5s，实际 ${elapsedMs}ms`);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetRateLimitController();
+  }
+});
+
+test('请求超时重试时应主动减半并发（背压降速），不再满并发死磕', async () => {
+  resetRateLimitController();
+  const client = new EmbeddingClient({
+    ...TEST_CONFIG,
+    apiKey: 'timeout-bp-key',
+    apiKeys: ['timeout-bp-key'],
+    maxConcurrency: 4,
+  });
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+
+  globalThis.fetch = (async () => {
+    calls++;
+    if (calls === 1) {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    return makeSuccessResponse(1);
+  }) as typeof fetch;
+
+  try {
+    const res = await client.embedBatch(['t1'], 1);
+    assert.equal(res.length, 1);
+    assert.equal(calls, 2);
+    assert.equal(
+      client.getRateLimiterStatus().currentConcurrency,
+      2,
+      'TimeoutError 重试前应将有效并发从 4 减半到 2',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetRateLimitController();
   }
 });

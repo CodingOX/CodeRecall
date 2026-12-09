@@ -21,14 +21,32 @@ import {
 import { logger } from '../utils/logger.js';
 import { LocalEmbeddingClient } from './localEmbedding.js';
 
-const REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+function resolveRequestTimeoutMs(): number {
+  const raw = Number.parseInt(process.env.EMBEDDINGS_REQUEST_TIMEOUT_MS || '', 10);
+  if (Number.isFinite(raw) && raw >= 1000) {
+    return raw;
+  }
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
+
+/** 解析 HTTP Retry-After 响应头（支持秒数格式），返回毫秒值 */
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const seconds = Number(headerValue.trim());
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.round(seconds * 1000);
+  }
+  return undefined;
+}
 
 /**
  * 合并调用方取消与单次 HTTP 硬超时，避免上游半开连接无限占用索引任务。
  */
 export function createRequestSignal(
   callerSignal?: AbortSignal,
-  timeoutMs = REQUEST_TIMEOUT_MS,
+  timeoutMs = resolveRequestTimeoutMs(),
 ): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   return callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
@@ -92,6 +110,7 @@ interface EmbeddingErrorResponse {
 interface EmbeddingApiError extends Error {
   status?: number;
   apiCode?: number | string;
+  retryAfterMs?: number;
 }
 
 /** Embedding 结果 */
@@ -509,12 +528,35 @@ class RateLimitController {
   }
 
   /**
+   * 超时或上游 503 过载时的轻量背压降速：
+   * 将有效并发减半（最小 1），防止客户端以满并发死磕已经过载的上游。
+   */
+  decreaseConcurrencyOnBackpressure(reason: string): void {
+    this.consecutiveSuccesses = 0;
+    if (this.currentConcurrency <= 1) {
+      return;
+    }
+    const previousConcurrency = this.currentConcurrency;
+    this.currentConcurrency = Math.max(1, Math.floor(this.currentConcurrency / 2));
+    logger.warn(
+      {
+        reason,
+        previousConcurrency,
+        newConcurrency: this.currentConcurrency,
+        activeRequests: this.activeRequests,
+      },
+      '背压降速：检测到超时/过载，并发减半',
+    );
+  }
+
+  /**
    * 触发 429 暂停
    *
    * AIMD 乘法减少：并发减半（最小 1），等待退避时间后恢复。
    * 首次 429 从 20→10，再次 10→5，以此类推，避免一刀切降到 1。
+   * 若服务端显式返回 Retry-After，优先遵循服务端建议的等待窗口。
    */
-  async triggerRateLimit(): Promise<void> {
+  async triggerRateLimit(retryAfterMs?: number): Promise<void> {
     // 如果已经在暂停中，等待现有的暂停结束
     if (this.isPaused && this.pausePromise) {
       logger.debug('速率限制：等待现有暂停结束');
@@ -529,9 +571,15 @@ class RateLimitController {
     const previousConcurrency = this.currentConcurrency;
     this.currentConcurrency = Math.max(1, Math.floor(this.currentConcurrency / 2));
 
+    const waitMs =
+      retryAfterMs !== undefined && retryAfterMs > 0
+        ? Math.min(this.maxBackoffMs, Math.max(200, retryAfterMs))
+        : this.backoffMs;
+
     logger.warn(
       {
-        backoffMs: this.backoffMs,
+        backoffMs: waitMs,
+        retryAfterMs: retryAfterMs ?? null,
         previousConcurrency,
         newConcurrency: this.currentConcurrency,
         activeRequests: this.activeRequests,
@@ -548,10 +596,12 @@ class RateLimitController {
     });
 
     // 等待退避时间
-    await sleep(this.backoffMs);
+    await sleep(waitMs);
 
-    // 增加下次的退避时间（指数退避）
-    this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs * 2);
+    // 仅在未指定 Retry-After 时才指数翻倍本地退避窗口，避免本地服务 429 后退避雪球过大
+    if (retryAfterMs === undefined) {
+      this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs * 2);
+    }
 
     // 恢复
     this.isPaused = false;
@@ -560,7 +610,7 @@ class RateLimitController {
     this.dispatchWaiters();
 
     logger.info(
-      { waitMs: this.backoffMs, currentConcurrency: this.currentConcurrency },
+      { waitMs, currentConcurrency: this.currentConcurrency },
       '速率限制：恢复请求',
     );
   }
@@ -634,7 +684,6 @@ export function resetRateLimitController(): void {
  * Embedding 客户端类
  */
 export class EmbeddingClient {
-  readonly preferredPipelinePrefetch = 2;
   private config: EmbeddingConfig;
   private readonly apiKeyPool: string[];
   private readonly rateLimitersByKey: Map<string, RateLimitController>;
@@ -648,6 +697,11 @@ export class EmbeddingClient {
     this.config = config || getEmbeddingConfig();
     this.apiKeyPool = this.buildApiKeyPool();
     this.rateLimitersByKey = this.buildRateLimitersByKey();
+  }
+
+  /** 单并发配置下关闭外层双缓冲预取，避免多批并发抢占本地 GPU 队列 */
+  get preferredPipelinePrefetch(): number {
+    return this.config.maxConcurrency <= 1 ? 1 : 2;
   }
 
   get preferredBatchSize(): number {
@@ -890,12 +944,15 @@ export class EmbeddingClient {
         const error = err as {
           message?: string;
           code?: string;
+          name?: string;
           status?: number;
           apiCode?: number | string;
+          retryAfterMs?: number;
         };
         const errorMessage = error.message || '';
         const isRateLimited =
           error.status === 429 || errorMessage.includes('429') || errorMessage.includes('rate');
+        const isTimeout = this.isTimeoutError(err);
         const isNetworkError = this.isNetworkError(err);
         const isTransientServerError = this.isTransientServerError(err);
         const isPayloadTooLarge = this.isPayloadTooLarge(err);
@@ -903,14 +960,22 @@ export class EmbeddingClient {
 
         if (isRateLimited) {
           rateLimiter.releaseForRetry();
-          await rateLimiter.triggerRateLimit();
+          await rateLimiter.triggerRateLimit(error.retryAfterMs);
           networkRetries = 0;
         } else if (
           (isNetworkError || isTransientServerError) &&
           networkRetries < MAX_NETWORK_RETRIES
         ) {
           networkRetries++;
-          const delayMs = INITIAL_RETRY_DELAY_MS * 2 ** (networkRetries - 1);
+          const delayMs =
+            error.retryAfterMs !== undefined && error.retryAfterMs > 0
+              ? error.retryAfterMs
+              : INITIAL_RETRY_DELAY_MS * 2 ** (networkRetries - 1);
+          if (isTimeout || isTransientServerError) {
+            rateLimiter.decreaseConcurrencyOnBackpressure(
+              isTimeout ? 'request_timeout' : `http_${error.status ?? 'overload'}`,
+            );
+          }
           logger.warn(
             {
               error: errorMessage,
@@ -1001,6 +1066,23 @@ export class EmbeddingClient {
         }
       }
     }
+  }
+
+  /**
+   * 判断是否为请求超时错误（AbortSignal.timeout 的 TimeoutError / ETIMEDOUT）
+   */
+  private isTimeoutError(err: unknown): boolean {
+    const error = err as { message?: string; code?: string; name?: string };
+    if (error.name === 'TimeoutError') {
+      return true;
+    }
+    const message = (error.message || '').toLowerCase();
+    return (
+      error.code === 'ETIMEDOUT' ||
+      message.includes('due to timeout') ||
+      message.includes('timed out') ||
+      message.includes('etimedout')
+    );
   }
 
   /**
@@ -1179,6 +1261,7 @@ export class EmbeddingClient {
       const apiErr: EmbeddingApiError = new Error(`Embedding API 错误: ${errorMsg}`);
       apiErr.status = response.status;
       apiErr.apiCode = data.code ?? data.error?.code;
+      apiErr.retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
       throw apiErr;
     }
 
