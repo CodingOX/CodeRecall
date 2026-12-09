@@ -14,10 +14,13 @@ CodeRecall 默认支持三种 Embedding 运行形态，通过 `~/.coderecall/.en
 | :--- | :--- | :--- |
 | `EMBEDDINGS_BASE_URL` | 当指向 `localhost` / `127.0.0.1` / `::1` 时**免填 API Key** | `http://127.0.0.1:18080/v1/embeddings` |
 | `RERANK_BASE_URL` | 当指向本地回环地址时同样**免填 API Key** | `http://127.0.0.1:18082/v1/rerank` |
-| `EMBEDDINGS_RATE_PROFILE` | 新增 `local` 档位（`maxConcurrency=4, maxRpm=0, maxTpm=0`，关闭云端 TPM 限流） | `local` |
-| `EMBEDDINGS_BATCH_SIZE` | 单次 HTTP 请求携带文本数（默认 `20`，可按显存与连续批处理调至 `32`） | `20` |
+| `EMBEDDINGS_RATE_PROFILE` | `local` 档位（默认 `maxConcurrency=4, maxRpm=0, maxTpm=0`，关闭云端 TPM 限流） | `local` |
+| `EMBEDDINGS_MAX_CONCURRENCY` | 显式覆盖最大并发（Apple Silicon MLX 推荐 `2`，配合 `EMBEDDINGS_BATCH_SIZE=64`） | `2` |
+| `EMBEDDINGS_BATCH_SIZE` | 单次 HTTP 请求携带文本数（默认 `20`，范围 `1–256`，MLX 推荐 `64`、`llama.cpp` 推荐 `32`） | `64` |
+| `EMBEDDINGS_REQUEST_TIMEOUT_MS` | 单次 Embedding HTTP 请求硬超时毫秒（默认 `30000`，最小 `1000`） | `30000` |
 | `EMBEDDINGS_QUERY_PREFIX` | 查询侧指令前缀；设 `auto` 时自动按模型名补全（支持 `Qwen3-Embedding`、`EmbeddingGemma`） | `auto` |
 | `EMBEDDINGS_DOCUMENT_PREFIX` | 文档建索引侧前缀；非空时自动纳入 `spaceId` 防串库 | `""` |
+| `CODE_RECALL_GLOBAL_INDEX_LOCK` | 本机 CPU / 回环地址默认自动开启跨仓全局串行锁 `local-index.lock`，防多仓并行打爆 GPU/CPU；设 `0`/`false`/`off` 可显式关闭 | `1` |
 
 ---
 
@@ -58,6 +61,24 @@ cp scripts/local-server/mlx_rerank_server.py ~/.coderecall/local-server/
 
 > 可将上述命令分别写入 `~/Library/LaunchAgents/com.coderecall.mlx-embedding.plist` 与 `~/Library/LaunchAgents/com.coderecall.mlx-rerank.plist` 实现 macOS 开机自启。
 
+#### 背压队列、查询插队与观测指标（`mlx_embedding_server.py`）
+
+`mlx_embedding_server.py` 内置有界优先级 GPU 调度器（`GpuPriorityScheduler`）与客户端协同保护：
+
+- **有界背压队列**：等待队列超出 `--max-queue-size` 时秒返 HTTP `429` + `Retry-After` 响应头，避免无界排队拖死本地服务。
+- **查询高优插队**：单次文本数 `<= --high-priority-max-texts` 的搜索查询走高优先级通道并保留独立排队槽位，避免在后台建索引期间被长队列饿死。
+- **断连即时止损**：拿锁前及微批推理间隙检测 `request.is_disconnected()`，客户端超时断开后立即释放 GPU 槽位并返回 `499`。
+- **客户端协同与跨仓锁**：CodeRecall 客户端会自动解析 `Retry-After` 精准退避，在遇到请求超时或 `502`/`503`/`504` 时将有效并发减半（单并发时流水线预取自动降为 `1`）；本机回环地址还会自动开启跨仓全局串行锁 `local-index.lock`，防止多仓并行索引打满单机 GPU。
+
+| 启动参数 | 默认值 | 说明 |
+| :--- | :---: | :--- |
+| `--sub-batch-size` | `20` | GPU 单次前向推理微批大小 |
+| `--max-queue-size` | `4` | 普通批量等待队列最大深度，超限立即返回 HTTP `429` |
+| `--retry-after` | `2` | 触发 `429` 背压时返回的 `Retry-After` 秒数 |
+| `--high-priority-max-texts` | `4` | 不超过该文本数的请求走高优插队通道，优先于后台索引 |
+
+`GET /health` 返回实时调度指标：`in_flight`、`queued`、`max_queue_size`、`rejected_total`、`cancelled_total`。
+
 ### 3. 修改 `~/.coderecall/.env`
 
 ```env
@@ -65,7 +86,8 @@ EMBEDDINGS_BASE_URL=http://127.0.0.1:18080/v1/embeddings
 EMBEDDINGS_MODEL=Qwen/Qwen3-Embedding-0.6B
 EMBEDDINGS_DIMENSIONS=1024
 EMBEDDINGS_RATE_PROFILE=local
-EMBEDDINGS_BATCH_SIZE=20
+EMBEDDINGS_MAX_CONCURRENCY=2
+EMBEDDINGS_BATCH_SIZE=64
 EMBEDDINGS_QUERY_PREFIX=auto
 
 # 可选本地 MLX Reranker（无需填 RERANK_API_KEYS）

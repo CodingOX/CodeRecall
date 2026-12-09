@@ -102,7 +102,7 @@ RERANK_MODEL=Qwen/Qwen3-Reranker-0.6B
 
 #### 方案二：自建本地 GPU 服务（推荐私有仓库，全本地不出网）
 
-- **Apple Silicon（MLX）**：仓库内置轻量 OpenAI 兼容服务脚本 [`scripts/local-server/mlx_embedding_server.py`](scripts/local-server/mlx_embedding_server.py) 与 [`scripts/local-server/mlx_rerank_server.py`](scripts/local-server/mlx_rerank_server.py)，推荐部署 `Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`；指向 `127.0.0.1` / `localhost` 等回环地址时免填 API Key，搭配 `EMBEDDINGS_RATE_PROFILE=local` 与 `EMBEDDINGS_QUERY_PREFIX=auto` 即可实现全本地零费用闭环。
+- **Apple Silicon（MLX）**：仓库内置轻量 OpenAI 兼容服务脚本 [`scripts/local-server/mlx_embedding_server.py`](scripts/local-server/mlx_embedding_server.py) 与 [`scripts/local-server/mlx_rerank_server.py`](scripts/local-server/mlx_rerank_server.py)，推荐部署 `Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`；指向 `127.0.0.1` / `localhost` 等回环地址时免填 API Key，搭配 `EMBEDDINGS_RATE_PROFILE=local`、`EMBEDDINGS_MAX_CONCURRENCY=2`、`EMBEDDINGS_BATCH_SIZE=64` 与 `EMBEDDINGS_QUERY_PREFIX=auto` 即可实现全本地零费用闭环。服务端内置有界背压队列、查询高优插队与断连止损，配合客户端 `Retry-After` 精准退避及跨仓 `local-index.lock` 串行保护，兼顾高吞吐与前台检索低延迟。
 - **跨平台通用 GPU（`llama.cpp`）**：macOS / Linux / Windows 可通过 `llama-server` 托管 `bge-m3` 与 `bge-reranker-v2-m3`。
 
 详细部署步骤与 `LaunchAgents` 自启配置见 [自建本地 GPU 服务指南](docs/developer/self-hosted-embedding.md)。
@@ -186,6 +186,9 @@ coderecall search \
 # 索引当前目录（或加 --force 强制重建）
 coderecall index .
 coderecall index /path/to/your/project --force
+
+# 后台 Hook 合并模式：同仓已有索引运行时仅写 index.pending 补扫标记并立即退出
+coderecall index . --coalesce
 
 # 检查向量索引与 FTS 索引一致性，并清理孤儿记录
 coderecall doctor /path/to/your/project

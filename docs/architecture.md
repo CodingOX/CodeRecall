@@ -112,6 +112,7 @@ flowchart TD
 ### 1. **Scanner 智能增量扫描**
 * 结合 `fdir` 和快速 `xxhash` 算法，在秒级对比文件的增、删、改。
 * **自愈更新 (Self-healing)**：`Indexer` 使用“先插新后删旧”的单调更新策略，杜绝索引黑洞。
+* **并发保护与合并触发**：写索引遵循“先项目文件锁（`withLock`）、后跨仓全局本地锁（`local-index.lock`，本机 CPU/回环地址默认开启）”的两级锁顺序；`coderecall index --coalesce` 在同仓已有存活索引进程时仅落盘 `index.pending` 并退出，由持锁者收尾补扫增量，避免后台 Git Hook 进程堆积。
 
 ### 2. **Semantic Splitter 语义分块**
 * 基于 Tree-sitter 可插拔架构实现代码解析（主包内置 JS / Python / Go，另有 10 门默认可选语言插件随主包安装与惰性加载）。
@@ -131,7 +132,7 @@ flowchart TD
 
 ### 5. **灵活模型推理与隐私边界**
 * **云端 API**：支持 OpenAI 兼容 Embedding / Reranker 接口与多 Key 轮转（默认免费 `BAAI/bge-m3`，可进阶 `Qwen3` 系列获得更好代码检索效果）。
-* **自建本地 GPU 服务**：支持 Apple Silicon MLX 与跨平台 `llama.cpp` 同时本地化 Embedding 与 Reranker，实现 100% 全本地不出网闭环（见 [自建本地 GPU 服务指南](developer/self-hosted-embedding.md)）。
+* **自建本地 GPU 服务**：支持 Apple Silicon MLX 与跨平台 `llama.cpp` 同时本地化 Embedding 与 Reranker，实现 100% 全本地不出网闭环（见 [自建本地 GPU 服务指南](developer/self-hosted-embedding.md)）。MLX 服务端内置有界优先级背压队列（小批量查询插队优先）、`429 Retry-After` 与断连止损，配合客户端超时/过载降速协同保护单机 GPU。
 * **内置 CPU 模型兜底**：通过 `EMBEDDINGS_PROVIDER=local` 使用内置 ONNX CPU 模型；仅将 Embedding 留在本地，Reranker 仍需远程或自建服务。
 
 > [!TIP]

@@ -127,8 +127,10 @@ bash scripts/publish-plugins.sh --version <x.y.z>
 | `CODE_RECALL_PROFILE` | balanced | 索引分片档位：`quality` / `balanced` / `performance` |
 | `EMBEDDINGS_RATE_PROFILE` | balanced | Embedding 限流档位：`safe` / `balanced` / `fast` / `local`（`local` 面向自建本地服务，默认并发 4，关闭 RPM/TPM 限流） |
 | `EMBEDDINGS_BATCH_SIZE` | 20 | 单次 Embedding HTTP 请求携带文本数（范围 `1–256`） |
+| `EMBEDDINGS_REQUEST_TIMEOUT_MS` | 30000 | 单次 Embedding HTTP 请求硬超时毫秒（最小 `1000`） |
 | `EMBEDDINGS_QUERY_PREFIX` | `""` | 查询侧指令前缀；设 `auto` 时按模型名自动补全（支持 `Qwen3-Embedding`、`EmbeddingGemma`），也可填自定义文本（支持 `\n` 转义） |
 | `EMBEDDINGS_DOCUMENT_PREFIX` | `""` | 文档建索引侧指令前缀；非空时自动纳入向量空间 `spaceId` 防串库 |
+| `CODE_RECALL_GLOBAL_INDEX_LOCK` | 自动 | 当 `EMBEDDINGS_PROVIDER=local` 或 `EMBEDDINGS_BASE_URL` 指向本机回环地址时自动开启跨仓全局串行锁 `local-index.lock`（公网 API 不受影响）；设 `0`/`false`/`off` 可关闭，`1`/`true`/`on` 可强制开启 |
 | `RERANK_TOP_N` | 10（`init` 模板默认写入 `20`） | Rerank 返回数量 |
 | `INCLUDE_PATTERNS` | - | 额外包含模式，用于显式纳入未知扩展名（逗号分隔） |
 | `IGNORE_PATTERNS` | - | 额外忽略模式（逗号分隔） |
@@ -151,5 +153,7 @@ bash scripts/publish-plugins.sh --version <x.y.z>
 | `EMBEDDINGS_KEY_MAX_CONCURRENCIES` | 按 Key 对齐的并发上限列表（逗号分隔，与 `_KEYS` 顺序对齐） |
 | `EMBEDDINGS_KEY_MAX_RPMS` | 按 Key 对齐的 RPM 列表 |
 | `EMBEDDINGS_KEY_MAX_TPMS` | 按 Key 对齐的 TPM 列表 |
+
+> **客户端退避与背压降速**：遇到 HTTP `429` 时会自动解析 `Retry-After` 响应头精准退避；遇到请求超时或上游 `502`/`503`/`504` 时会自动将有效并发减半（单并发时流水线预取同步降为 `1`），防止重试风暴。
 
 源码真相：`src/config.ts` 的 `DEFAULT_ENV_TEMPLATE` 与 `getEmbeddingConfig()` / `getRerankerConfig()`。
