@@ -86,67 +86,67 @@ importers:
         version: 5.9.3
     optionalDependencies:
       '@alistar.max/coderecall-lang-c':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-c
       '@alistar.max/coderecall-lang-cpp':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-cpp
       '@alistar.max/coderecall-lang-csharp':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-csharp
       '@alistar.max/coderecall-lang-java':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-java
       '@alistar.max/coderecall-lang-kotlin':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-kotlin
       '@alistar.max/coderecall-lang-php':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-php
       '@alistar.max/coderecall-lang-ruby':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-ruby
       '@alistar.max/coderecall-lang-rust':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-rust
       '@alistar.max/coderecall-lang-swift':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-swift
       '@alistar.max/coderecall-lang-typescript':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:packages/lang-typescript
 
   packages/lang-all:
     dependencies:
       '@alistar.max/coderecall-lang-c':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-c
       '@alistar.max/coderecall-lang-cpp':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-cpp
       '@alistar.max/coderecall-lang-csharp':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-csharp
       '@alistar.max/coderecall-lang-java':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-java
       '@alistar.max/coderecall-lang-kotlin':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-kotlin
       '@alistar.max/coderecall-lang-php':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-php
       '@alistar.max/coderecall-lang-ruby':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-ruby
       '@alistar.max/coderecall-lang-rust':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-rust
       '@alistar.max/coderecall-lang-swift':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-swift
       '@alistar.max/coderecall-lang-typescript':
-        specifier: ^0.2.0
+        specifier: ^0.3.0
         version: link:../lang-typescript
 
   packages/lang-c:
