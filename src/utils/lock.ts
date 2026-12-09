@@ -6,8 +6,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { getEmbeddingProvider, isLoopbackUrl } from '../config.js';
 import { logger } from './logger.js';
-import { getProjectLockPath } from './paths.js';
+import { getLocalIndexGlobalLockPath, getProjectLockPath } from './paths.js';
 
 const LOCK_CHECK_INTERVAL_MS = 100; // 检查间隔
 const LOCK_WRITE_GRACE_MS = 2000; // 锁文件写入宽限期，避免误删刚创建的锁
@@ -79,19 +80,41 @@ function isLockValid(lockPath: string): boolean {
 }
 
 /**
- * 获取锁
- *
- * @param projectId 项目 ID
- * @param operation 操作描述（用于日志）
- * @param timeoutMs 等待超时时间，默认 30 秒
- * @returns 是否成功获取锁
+ * 检查指定项目的索引锁是否正被存活进程持有。
  */
-async function acquireLock(
-  projectId: string,
+export function isProjectLocked(projectId: string): boolean {
+  return isLockValid(getLockFilePath(projectId));
+}
+
+/**
+ * 判断当前是否需要启用“跨仓库全局本地索引串行锁”。
+ *
+ * 仅当使用本机 CPU 模型或本机回环 Embedding 服务时开启（可通过 CODE_RECALL_GLOBAL_INDEX_LOCK=0 显式关闭），
+ * 避免多仓库同时触发后台索引把单机 MLX/CPU 打爆；公网多 Key API 保持跨仓并发不受影响。
+ */
+export function shouldUseGlobalLocalIndexLock(): boolean {
+  const override = process.env.CODE_RECALL_GLOBAL_INDEX_LOCK?.trim().toLowerCase();
+  if (override === '0' || override === 'false' || override === 'off') {
+    return false;
+  }
+  if (override === '1' || override === 'true' || override === 'on') {
+    return true;
+  }
+  if (getEmbeddingProvider() === 'local') {
+    return true;
+  }
+  return isLoopbackUrl(process.env.EMBEDDINGS_BASE_URL);
+}
+
+/**
+ * 获取任意路径文件锁（底层通用原语）
+ */
+async function acquireLockFile(
+  lockPath: string,
+  label: string,
   operation: string,
   timeoutMs: number = 30000,
 ): Promise<boolean> {
-  const lockPath = getLockFilePath(projectId);
   const dir = path.dirname(lockPath);
 
   // 确保目录存在
@@ -112,7 +135,7 @@ async function acquireLock(
 
       // 使用 wx：文件已存在则抛 EEXIST，避免锁被覆盖
       fs.writeFileSync(lockPath, JSON.stringify(lockInfo), { flag: 'wx' });
-      logger.debug({ projectId: projectId.slice(0, 10), operation }, '获取锁成功');
+      logger.debug({ lock: label, operation }, '获取锁成功');
       return true;
     } catch (err) {
       const error = err as NodeJS.ErrnoException;
@@ -122,7 +145,7 @@ async function acquireLock(
         if (!isLockValid(lockPath)) {
           try {
             fs.unlinkSync(lockPath);
-            logger.warn({ projectId: projectId.slice(0, 10) }, '移除失效锁');
+            logger.warn({ lock: label }, '移除失效锁');
             continue;
           } catch (unlinkErr) {
             const unlinkError = unlinkErr as NodeJS.ErrnoException;
@@ -132,7 +155,7 @@ async function acquireLock(
             }
           }
         } else {
-          logger.debug({ projectId: projectId.slice(0, 10) }, '等待锁释放...');
+          logger.debug({ lock: label }, '等待锁释放...');
         }
       } else {
         logger.debug({ error: error.message }, '获取锁失败，重试中...');
@@ -143,18 +166,14 @@ async function acquireLock(
     await new Promise((resolve) => setTimeout(resolve, LOCK_CHECK_INTERVAL_MS));
   }
 
-  logger.warn({ projectId: projectId.slice(0, 10), timeoutMs }, '获取锁超时');
+  logger.warn({ lock: label, timeoutMs }, '获取锁超时');
   return false;
 }
 
 /**
- * 释放锁
- *
- * @param projectId 项目 ID
+ * 释放指定路径文件锁（仅允许持锁进程自身释放）
  */
-function releaseLock(projectId: string): void {
-  const lockPath = getLockFilePath(projectId);
-
+function releaseLockFile(lockPath: string, label: string): void {
   try {
     if (!fs.existsSync(lockPath)) {
       return;
@@ -166,7 +185,7 @@ function releaseLock(projectId: string): void {
 
     if (lockInfo.pid === process.pid) {
       fs.unlinkSync(lockPath);
-      logger.debug({ projectId: projectId.slice(0, 10) }, '释放锁成功');
+      logger.debug({ lock: label }, '释放锁成功');
     } else {
       logger.warn({ ownPid: process.pid, lockPid: lockInfo.pid }, '尝试释放非自己持有的锁');
     }
@@ -193,15 +212,46 @@ export async function withLock<T>(
   fn: () => Promise<T>,
   timeoutMs: number = 30000,
 ): Promise<T> {
-  const acquired = await acquireLock(projectId, operation, timeoutMs);
+  const lockPath = getLockFilePath(projectId);
+  const label = projectId.slice(0, 10);
+  const acquired = await acquireLockFile(lockPath, label, operation, timeoutMs);
 
   if (!acquired) {
-    throw new Error(`无法获取项目锁 (${projectId.slice(0, 10)})，其他进程正在操作索引`);
+    throw new Error(`无法获取项目锁 (${label})，其他进程正在操作索引`);
   }
 
   try {
     return await fn();
   } finally {
-    releaseLock(projectId);
+    releaseLockFile(lockPath, label);
+  }
+}
+
+/**
+ * 本地/回环 Embedding 场景下的跨仓库全局索引串行锁。
+ *
+ * 调用方应严格遵守“先项目锁、后全局本地索引锁”的加锁顺序，杜绝死锁。
+ */
+export async function withGlobalLocalIndexLock<T>(
+  operation: string,
+  fn: () => Promise<T>,
+  timeoutMs: number = 10 * 60 * 1000,
+): Promise<T> {
+  if (!shouldUseGlobalLocalIndexLock()) {
+    return fn();
+  }
+
+  const lockPath = getLocalIndexGlobalLockPath();
+  const label = 'local-index-global';
+  const acquired = await acquireLockFile(lockPath, label, operation, timeoutMs);
+
+  if (!acquired) {
+    throw new Error('无法获取本地全局索引锁，其他仓库正在使用本地模型构建索引');
+  }
+
+  try {
+    return await fn();
+  } finally {
+    releaseLockFile(lockPath, label);
   }
 }

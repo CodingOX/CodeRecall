@@ -86,6 +86,16 @@ export function getProjectLockPath(projectId: string): string {
   return path.join(getProjectDataDir(projectId), 'index.lock');
 }
 
+/** 同仓后台 Hook 防堆积标记文件：持锁进程结束前若检测到该文件会自动补扫一轮增量。 */
+export function getProjectIndexPendingPath(projectId: string): string {
+  return path.join(getProjectDataDir(projectId), 'index.pending');
+}
+
+/** 面向本地/回环 Embedding 服务时的跨仓库全局索引串行锁，防止多仓同时打爆单机 GPU/CPU。 */
+export function getLocalIndexGlobalLockPath(): string {
+  return path.join(getDataBaseDir(), 'local-index.lock');
+}
+
 export function getDefaultEnvFilePath(): string {
   return path.join(getConfigBaseDir(), DEFAULT_ENV_NAME);
 }

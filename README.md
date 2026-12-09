@@ -237,8 +237,8 @@ LOG_LEVEL=debug coderecall search --information-request "..."
    - 若未来某环境未安装 `coderecall`，Hook 必须静默 `exit 0`，绝不能影响正常 `git commit`。
 
 3. 绝对禁止阻塞提交流程：
-   - 必须在后台彻底脱钩执行（断开 stdin/stdout/stderr）：
-     `nohup "$CODERECALL_BIN" index "$REPO_ROOT" </dev/null >>"${HOME}/.coderecall/logs/git-hook.log" 2>&1 &`
+   - 必须在后台彻底脱钩执行（断开 stdin/stdout/stderr），并开启 `--coalesce` 避免同仓短时间多次触发堆出重复进程：
+     `nohup "$CODERECALL_BIN" index --coalesce "$REPO_ROOT" </dev/null >>"${HOME}/.coderecall/logs/git-hook.log" 2>&1 &`
    - Hook 脚本立即 `exit 0` 返回，不等待索引结束；`post-checkout` 仅在切换分支（`[ "${3:-0}" = "1" ]`）时触发，忽略单文件 `git checkout -- <file>`。
 
 4. 校验与反馈：
@@ -269,8 +269,8 @@ LOG_DIR="${HOME}/.coderecall/logs"
 mkdir -p "$LOG_DIR"
 
 # 关键：关闭 stdin/stdout/stderr 文件描述符并脱钩到后台，
-# 确保终端与 IDE Git 插件毫秒级返回，不等待索引完成
-nohup "$CODERECALL_BIN" index "$REPO_ROOT" \
+# 启用 --coalesce 合并同仓重复触发，确保终端与 IDE Git 插件毫秒级返回
+nohup "$CODERECALL_BIN" index --coalesce "$REPO_ROOT" \
   </dev/null >>"$LOG_DIR/git-hook.log" 2>&1 &
 
 exit 0
@@ -297,7 +297,7 @@ chmod +x .git/hooks/post-checkout
 
 **为什么不会阻塞或互相干扰？**
 - **零阻塞返回**：通过 `nohup ... </dev/null >>... 2>&1 &` 彻底断开标准输入/输出/错误流，无论是命令行还是 VS Code / IntelliJ 等 GUI 客户端都能立即完成提交。
-- **连续提交安全**：CodeRecall 内置按项目隔离的跨进程文件锁（`withLock`），短时间连续提交会安全串行增量更新，不会损坏 SQLite / LanceDB 索引。
+- **连续提交安全**：CodeRecall 内置按项目隔离的跨进程文件锁（`withLock`）、本地模型跨仓全局串行锁（`local-index.lock`）以及 `--coalesce` 合并触发机制，短时间连续提交或多仓并行拉取都会安全串行增量更新，不会损坏索引也不会打爆本机 GPU/CPU。
 - **本地私有、不影响团队**：`.git/hooks/` 不受 Git 版本控制；若环境未安装 `coderecall`，脚本直接 `exit 0` 跳过。
 - **日志可观测**：后台增量日志追加写入 `~/.coderecall/logs/git-hook.log`，排查方便。
 

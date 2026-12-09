@@ -15,7 +15,7 @@ import {
   repairChunkIndexConsistency,
 } from './search/chunkIndexConsistency.js';
 import { logger } from './utils/logger.js';
-import { getConfigBaseDir } from './utils/paths.js';
+import { getConfigBaseDir, getProjectIndexPendingPath } from './utils/paths.js';
 
 // 读取 package.json 获取版本号
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -94,50 +94,101 @@ cli
 cli
   .command('index [path]', '扫描代码库并建立索引')
   .option('-f, --force', '强制重新索引')
-  .action(async (targetPath: string | undefined, options: { force?: boolean }) => {
-    const rootPath = targetPath ? path.resolve(targetPath) : process.cwd();
-    const projectId = generateProjectId(rootPath);
+  .option('--coalesce', '若同仓已有索引进程运行，仅写补扫标记并立即退出，避免 Hook 进程堆积')
+  .action(
+    async (
+      targetPath: string | undefined,
+      options: { force?: boolean; coalesce?: boolean },
+    ) => {
+      const rootPath = targetPath ? path.resolve(targetPath) : process.cwd();
+      const projectId = generateProjectId(rootPath);
 
-    logger.debug(`开始扫描: ${rootPath}`);
-    logger.debug(`项目 ID: ${projectId}`);
-    if (options.force) {
-      logger.info('强制重新索引: 是');
-    }
+      logger.debug(`开始扫描: ${rootPath}`);
+      logger.debug(`项目 ID: ${projectId}`);
+      if (options.force) {
+        logger.info('强制重新索引: 是');
+      }
 
-    const startTime = Date.now();
+      const startTime = Date.now();
 
-    try {
-      const { withLock } = await import('./utils/lock.js');
+      try {
+        const { isProjectLocked, withGlobalLocalIndexLock, withLock } = await import(
+          './utils/lock.js'
+        );
+        const pendingPath = getProjectIndexPendingPath(projectId);
 
-      // 进度日志节流：只在 30%、60%、90% 时输出（100% 由扫描完成日志代替）
-      let lastLoggedPercent = 0;
-      const stats: ScanStats = await withLock(
-        projectId,
-        'index',
-        async () =>
-          scan(rootPath, {
-            force: options.force,
-            onProgress: (current, total, message) => {
-              if (total !== undefined) {
-                const percent = Math.floor((current / total) * 100);
-                if (percent >= lastLoggedPercent + 30 && percent < 100) {
-                  logger.info(`索引进度: ${percent}% - ${message || ''}`);
-                  lastLoggedPercent = Math.floor(percent / 30) * 30;
+        // 后台 Hook 合并模式：同仓已有存活索引进程时仅落盘 pending 标记并退出，由持锁者收尾补扫
+        if (options.coalesce && !options.force && isProjectLocked(projectId)) {
+          await fs.mkdir(path.dirname(pendingPath), { recursive: true });
+          await fs.writeFile(pendingPath, `${Date.now()}\n`, 'utf-8');
+          logger.info(
+            { projectId: projectId.slice(0, 10), rootPath },
+            '同仓库索引进行中，已合并本次后台触发并退出',
+          );
+          return;
+        }
+
+        // 严格遵守“先项目锁、后全局本地索引锁”顺序，防止跨仓库并发打爆本地 MLX/CPU 且无死锁
+        const stats: ScanStats = await withLock(
+          projectId,
+          'index',
+          async () =>
+            withGlobalLocalIndexLock(
+              `index:${projectId.slice(0, 10)}`,
+              async () => {
+                let latestStats: ScanStats | null = null;
+                let forceCurrentRound = Boolean(options.force);
+                const MAX_COALESCE_ROUNDS = 3;
+
+                for (let round = 0; round < MAX_COALESCE_ROUNDS; round++) {
+                  // 清除本轮开始前已有的 pending 标记，若扫描期间再有新提交则会重新生成
+                  await fs.rm(pendingPath, { force: true }).catch(() => {});
+
+                  // 进度日志节流：只在 30%、60%、90% 时输出（100% 由扫描完成日志代替）
+                  let lastLoggedPercent = 0;
+                  latestStats = await scan(rootPath, {
+                    force: forceCurrentRound,
+                    onProgress: (current, total, message) => {
+                      if (total !== undefined) {
+                        const percent = Math.floor((current / total) * 100);
+                        if (percent >= lastLoggedPercent + 30 && percent < 100) {
+                          logger.info(`索引进度: ${percent}% - ${message || ''}`);
+                          lastLoggedPercent = Math.floor(percent / 30) * 30;
+                        }
+                      }
+                    },
+                  });
+
+                  forceCurrentRound = false;
+
+                  // 若扫描期间没有新合并触发，直接结束
+                  try {
+                    await fs.access(pendingPath);
+                    logger.info(
+                      { projectId: projectId.slice(0, 10), round: round + 2 },
+                      '检测到索引期间有新的合并触发，追加一轮增量扫描',
+                    );
+                  } catch {
+                    break;
+                  }
                 }
-              }
-            },
-          }),
-        10 * 60 * 1000,
-      );
 
-      const duration = ((Date.now() - startTime) / 1000).toFixed(2);
-      logger.info(formatIndexSummary(stats, duration));
-    } catch (err) {
-      const error = err as { message?: string; stack?: string };
-      logger.error({ err, stack: error.stack }, `索引失败: ${error.message}`);
-      process.exit(1);
-    }
-  });
+                return latestStats as ScanStats;
+              },
+              10 * 60 * 1000,
+            ),
+          10 * 60 * 1000,
+        );
+
+        const duration = ((Date.now() - startTime) / 1000).toFixed(2);
+        logger.info(formatIndexSummary(stats, duration));
+      } catch (err) {
+        const error = err as { message?: string; stack?: string };
+        logger.error({ err, stack: error.stack }, `索引失败: ${error.message}`);
+        process.exit(1);
+      }
+    },
+  );
 
 cli.command('mcp', '启动 MCP 服务器').action(async () => {
   // 动态导入并启动 MCP 服务器
